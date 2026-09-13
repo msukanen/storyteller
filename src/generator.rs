@@ -1,0 +1,248 @@
+//! The seam between game logic and whatever actually produces text.
+//!
+//! Game logic should depend only on `StoryGenerator`, never on a concrete
+//! backend - that's what lets you unit-test with `MockGenerator` and only
+//! pull in a real model at the edges (the example binary, a future CLI/UI).
+
+use encoding_rs::Decoder;
+use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::LlamaContext;
+use llama_cpp_2::llama_backend::LlamaBackend;
+use llama_cpp_2::llama_batch::LlamaBatch;
+use llama_cpp_2::model::params::LlamaModelParams;
+use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
+use llama_cpp_2::sampling::LlamaSampler;
+
+use crate::domain::GameState;
+use crate::error::{Result, StoryError};
+
+/// Anything that can turn the current game state + a player's input into
+/// the next beat of narration.
+pub trait StoryGenerator {
+    fn generate(&mut self, state: &GameState, player_input: &str) -> Result<String>;
+}
+
+impl<T: StoryGenerator + ?Sized> StoryGenerator for Box<T> {
+    fn generate(&mut self, state: &GameState, player_input: &str) -> Result<String> {
+        (**self).generate(state, player_input)
+    }
+}
+
+/// A trivial generator that echoes input back. Useful for unit-testing game
+/// logic (turn handling, state updates) without paying the cost of loading
+/// a real model.
+#[derive(Default)]
+pub struct MockGenerator;
+
+impl StoryGenerator for MockGenerator {
+    fn generate(&mut self, _state: &GameState, player_input: &str) -> Result<String> {
+        Ok(format!("[mock narration in response to: \"{player_input}\"]"))
+    }
+}
+
+/// Sampling parameters for generation. Moderate temperature tends to suit
+/// GM-style narration better than greedy decoding, which reads flat.
+#[derive(Debug, Clone)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub repeat_penalty: f32,
+    pub max_tokens: usize,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.8,
+            top_p: 0.95,
+            repeat_penalty: 1.1,
+            max_tokens: 400,
+        }
+    }
+}
+
+/// Local-model backend built on `llama-cpp-2` (checked against 0.1.156's
+/// actual API - see the crate's docs.rs page if you land on a different
+/// version and something here doesn't compile).
+///
+/// A quirk worth knowing up front: `LlamaContext<'model>` borrows from the
+/// `LlamaModel` it was created from, but we want to own both the model and
+/// its context together in one struct (so a session can keep reusing the
+/// same context/KV cache across turns). That's a self-referential struct,
+/// which safe Rust can't express directly - so this uses the `ouroboros`
+/// crate to do it soundly instead of hand-rolled `unsafe`.
+#[ouroboros::self_referencing]
+struct ModelAndContextInner {
+    model: LlamaModel,
+    #[borrows(model)]
+    #[covariant]
+    context: LlamaContext<'this>,
+}
+
+pub struct LlamaCppGenerator {
+    // Kept alive for as long as the model/context exist, per llama-cpp-2's
+    // API contract, even though nothing here calls methods on it directly
+    // after setup.
+    _backend: LlamaBackend,
+    inner: ModelAndContextInner,
+    /// UTF-8 is decoded across token boundaries since a single token can be
+    /// a partial character (common with emoji, CJK text, or accents).
+    decoder: Decoder,
+    sampler: LlamaSampler,
+    pub sampling: SamplingParams,
+}
+
+impl LlamaCppGenerator {
+    /// Load a GGUF model from disk and set up an inference context.
+    /// Model loading is expensive, so this should happen once at startup,
+    /// not per-generation call.
+    ///
+    /// `ctx_size` is the context window in tokens - 4096 is a reasonable
+    /// default for most 7-8B instruct models; raise it if your prompts
+    /// (scene + history + input) are getting truncated.
+    pub fn load(model_path: impl Into<String>, ctx_size: u32) -> Result<Self> {
+        let model_path = model_path.into();
+
+        let backend = LlamaBackend::init().map_err(|e| StoryError::ModelLoad {
+            path: model_path.clone(),
+            source: anyhow::anyhow!(e),
+        })?;
+
+        let model_params = LlamaModelParams::default();
+        let model = LlamaModel::load_from_file(&backend, &model_path, &model_params).map_err(
+            |e| StoryError::ModelLoad {
+                path: model_path.clone(),
+                source: anyhow::anyhow!(e),
+            },
+        )?;
+
+        let ctx_params =
+            LlamaContextParams::default().with_n_ctx(std::num::NonZeroU32::new(ctx_size));
+
+        let inner = ModelAndContextInnerTryBuilder {
+            model,
+            context_builder: |model| model.new_context(&backend, ctx_params),
+        }
+        .try_build()
+        .map_err(|e| StoryError::ModelLoad {
+            path: model_path.clone(),
+            source: anyhow::anyhow!(e),
+        })?;
+
+        let sampler = LlamaSampler::chain_simple([
+            LlamaSampler::top_p(SamplingParams::default().top_p, 1),
+            LlamaSampler::temp(SamplingParams::default().temperature),
+            LlamaSampler::dist(rand_seed()),
+        ]);
+
+        Ok(Self {
+            _backend: backend,
+            inner,
+            decoder: encoding_rs::UTF_8.new_decoder(),
+            sampler,
+            sampling: SamplingParams::default(),
+        })
+    }
+}
+
+impl StoryGenerator for LlamaCppGenerator {
+    fn generate(&mut self, state: &GameState, player_input: &str) -> Result<String> {
+        let messages = crate::prompt::build_chat_messages(state, player_input);
+        let max_tokens = self.sampling.max_tokens;
+
+        // Convert our backend-agnostic messages into llama-cpp-2's type,
+        // then let the model apply its own chat template. This is what
+        // lets an instruct model reliably emit an end-of-turn token instead
+        // of rambling to `max_tokens` every response.
+        let llama_messages: std::result::Result<Vec<LlamaChatMessage>, _> = messages
+            .into_iter()
+            .map(|m| LlamaChatMessage::new(m.role.as_str().to_string(), m.content))
+            .collect();
+        let llama_messages = llama_messages.map_err(|e| StoryError::Prompt(e.to_string()))?;
+
+        self.inner.with_mut(|fields| {
+            let model = fields.model;
+            let ctx = fields.context;
+
+            let tmpl = model
+                .chat_template(None)
+                .map_err(|e| StoryError::Prompt(e.to_string()))?;
+            let prompt = model
+                .apply_chat_template(&tmpl, &llama_messages, true)
+                .map_err(|e| StoryError::Prompt(e.to_string()))?;
+
+            let tokens = model
+                .str_to_token(&prompt, AddBos::Always)
+                .map_err(|e| StoryError::Prompt(e.to_string()))?;
+
+            // Each call re-decodes the full prompt (scene + bounded history
+            // + this input) from scratch rather than incrementally
+            // extending the previous turn's KV cache, so start from a clean
+            // cache each time. This is simpler and always correct; reusing
+            // the cache across turns is a valid future optimization but
+            // requires tracking which prefix is still shared turn-to-turn.
+            ctx.clear_kv_cache();
+
+            // Feed the whole prompt through in one batch, then decode one
+            // new token at a time - this is the standard llama.cpp
+            // prompt-processing + generation-loop split.
+            let mut batch = LlamaBatch::new(tokens.len().max(512), 1);
+            batch
+                .add_sequence(&tokens, 0, false)
+                .map_err(|e| StoryError::Inference(e.to_string()))?;
+            ctx.decode(&mut batch)
+                .map_err(|e| StoryError::Inference(e.to_string()))?;
+
+            let mut n_past = tokens.len() as i32;
+            let mut output = String::new();
+            let mut hit_eog = false;
+
+            for _ in 0..max_tokens {
+                let token = self.sampler.sample(ctx, batch.n_tokens() - 1);
+                self.sampler.accept(token);
+
+                if model.is_eog_token(token) {
+                    hit_eog = true;
+                    break;
+                }
+
+                let piece = model
+                    .token_to_piece(token, &mut self.decoder, false, None)
+                    .map_err(|e| StoryError::Inference(e.to_string()))?;
+                output.push_str(&piece);
+
+                batch.clear();
+                batch
+                    .add(token, n_past, &[0], true)
+                    .map_err(|e| StoryError::Inference(e.to_string()))?;
+                ctx.decode(&mut batch)
+                    .map_err(|e| StoryError::Inference(e.to_string()))?;
+                n_past += 1;
+            }
+
+            // Cheap diagnostic: tells you whether a cut-off response is
+            // because the model genuinely didn't stop (worth investigating
+            // the chat template / is_eog_token) or just ran past the token
+            // budget (worth raising `sampling.max_tokens` or tightening the
+            // system prompt's length instruction instead).
+            if !hit_eog {
+                eprintln!(
+                    "[debug] generation hit the {max_tokens}-token budget without an end-of-generation token"
+                );
+            }
+
+            Ok(output.trim().to_string())
+        })
+    }
+}
+
+/// A quick-and-dirty random seed for the `dist` sampler, so consecutive runs
+/// don't produce identical narration. Swap for a fixed seed if you want
+/// reproducible output (handy for debugging prompts).
+fn rand_seed() -> u32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(42)
+}
