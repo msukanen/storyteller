@@ -13,16 +13,19 @@ use storyteller_core::LlamaCppGenerator;
 
 fn main() -> storyteller_core::Result<()> {
     // Swap this for a real model, e.g.:
-      let mut session = StorySession::new(
-          "A torchlit cave entrance deep in the Ember Hills",
-          LlamaCppGenerator::load("models/model.gguf", 4096)?,
-      );
+       let mut session = StorySession::new(
+           "A torchlit cave entrance deep in the Ember Hills",
+           LlamaCppGenerator::load("models/model.gguf", 4096)?,
+       );
     // let mut session = StorySession::new(
     //     "A torchlit cave entrance deep in the Ember Hills",
     //     MockGenerator,
     // );
 
-    session.add_character(Character::new(
+    // `Character::player` marks Kael as who "you" refers to in narration -
+    // plain `Character::new` builds an NPC instead, which is why earlier
+    // versions of this example had the model treat Kael as a bystander.
+    session.add_character(Character::player(
         "Kael",
         "A cautious ranger, low on arrows, more curious than brave",
     ));
@@ -40,11 +43,9 @@ fn main() -> storyteller_core::Result<()> {
 
     // The session's state (scene, characters, flags, history) can be saved
     // and resumed independently of the generator, e.g.:
-    //   let saved = session.to_json()?;
-    //   std::fs::write("save.json", saved)?;
+    //   session.save_to_file("save.json")?;
     //   ...later...
-    //   let state = StorySession::<MockGenerator>::state_from_json(&std::fs::read_to_string("save.json")?)?;
-    //   let mut session = StorySession::from_state(state, MockGenerator);
+    //   let mut session = StorySession::load_from_file("save.json", MockGenerator)?;
 
     Ok(())
 }

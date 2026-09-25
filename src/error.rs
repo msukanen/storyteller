@@ -17,6 +17,9 @@ pub enum StoryError {
 
     #[error("serialization failed: {0}")]
     Serialization(String),
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, StoryError>;

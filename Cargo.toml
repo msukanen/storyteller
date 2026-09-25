@@ -26,3 +26,6 @@ encoding_rs = "0.8"
 [[example]]
 name = "play"
 path = "examples/play.rs"
+
+[badges]
+maintenance = { status = "experimental" }

@@ -99,6 +99,25 @@ impl<G: StoryGenerator> StorySession<G> {
         serde_json::from_str(json)
             .map_err(|e| StoryError::Serialization(format!("failed to load session: {e}")))
     }
+
+    /// Save the session's state to a file at `path` (creating or
+    /// overwriting it). Same caveat as `to_json`: only state is saved, not
+    /// the generator - reload with a fresh one via `load_from_file`.
+    pub fn save_to_file(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        let json = self.to_json()?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+
+    /// Load a session previously written by `save_to_file`, pairing the
+    /// saved state with a freshly constructed generator (e.g. a new
+    /// `LlamaCppGenerator::load(...)` call - the model/context aren't part
+    /// of the save file).
+    pub fn load_from_file(path: impl AsRef<std::path::Path>, generator: G) -> Result<Self> {
+        let json = std::fs::read_to_string(path)?;
+        let state = Self::state_from_json(&json)?;
+        Ok(Self::from_state(state, generator))
+    }
 }
 
 #[cfg(test)]
@@ -125,5 +144,20 @@ mod tests {
 
         assert_eq!(restored_state.scene, "A quiet clearing");
         assert_eq!(restored_state.history.len(), 2);
+    }
+
+    #[test]
+    fn round_trips_through_a_file() {
+        let mut session = StorySession::new("A quiet clearing", MockGenerator);
+        session.act("I look around.").unwrap();
+
+        let path = std::env::temp_dir().join("storyteller_core_save_test.json");
+        session.save_to_file(&path).unwrap();
+
+        let restored = StorySession::load_from_file(&path, MockGenerator).unwrap();
+        assert_eq!(restored.state().scene, "A quiet clearing");
+        assert_eq!(restored.history().len(), 2);
+
+        std::fs::remove_file(&path).unwrap();
     }
 }

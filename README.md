@@ -1,5 +1,7 @@
 # Storyteller
 
+**status:** experimental — things *will* break.
+
 Rust + LLM ... storyteller/GM.
 
 ## Tech

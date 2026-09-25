@@ -1,0 +1,45 @@
+{
+  "scene": "A torchlit cave entrance deep in the Ember Hills",
+  "characters": [
+    {
+      "name": "Kael",
+      "description": "A cautious ranger, low on arrows, more curious than brave",
+      "traits": [],
+      "inventory": [],
+      "stats": {}
+    }
+  ],
+  "flags": {},
+  "history": [
+    {
+      "PlayerInput": {
+        "text": "look around"
+      }
+    },
+    {
+      "Narration": {
+        "text": "As you peer into the torchlit cave entrance, the flickering flames dance across the rough-hewn stone walls, casting eerie shadows that seem to writhe like living things. The air emanating from within is heavy with the scent of damp earth and smoke, making your throat prickle with a mixture of curiosity and trepidation. The cave's mouth yawns open like a dark maw, its edges worn smooth by the relentless passage of time and wind. To either side, the hill's rugged terrain rises up, a tumble of boulders and scrubby vegetation that seems to be watching you with an unblinking gaze.\n\nAbove, the night sky is a deep, foreboding purple, with stars twinkling like ice chips scattered across a black velvet cloak. A gentle breeze stirs, carrying the faint whisper of rustling leaves and the distant howl of a solitary wolf. The sound sends a shiver down your spine, but you can't quite tell if it's fear or anticipation that's sparking your senses.\n\nYour gaze lingers on the cave's entrance, where a figure lies slumped against the wall, shrouded in darkness. It's impossible to discern any features, but the stillness of the form suggests that whatever or whoever it is, it's been here for some time. Your mind begins to whirl with questions: Who is this? What brought them to this place? And what secrets might the cave itself hold?"
+      }
+    },
+    {
+      "PlayerInput": {
+        "text": "I'll check them closer"
+      }
+    },
+    {
+      "Narration": {
+        "text": "As you approach the figure, you can see that it's a woman, dressed in tattered leather armor and clutching a sword that's slipped from her grasp. Her dark hair is matted with dirt and twigs, and her face is pale in the torchlight. A faint scent of smoke and sweat clings to her, but it's not the acrid tang of battle – it's more like the smell of a long, hard journey. Her eyes are closed, and a faint tremble runs through her body, as if she's shivering with cold or something far more sinister.\n\nYou notice that her sword, a sturdy-looking longsword with a worn leather scabbard, lies a few feet away, its blade smeared with a substance that looks alarmingly like...not blood, exactly, but something similar. The woman's clothes are torn and stained, but there's no obvious sign of injury or trauma. It's almost as if she's been...waiting, somehow, as if she's been expecting someone – or something. Your eyes narrow, trying to read the situation, and you wonder what might have brought her to this forsaken place.\n\nAs you examine the woman more closely, you begin to feel a creeping sense of unease. Something about her presence seems...off, like she's been set up to lure or trap someone, or perhaps to wait for a signal. Your mind is racing with questions, and you're not sure what to make of this strange, solemn figure."
+      }
+    },
+    {
+      "PlayerInput": {
+        "text": "just in case, I go get the sword, one eye kept at the figure"
+      }
+    },
+    {
+      "Narration": {
+        "text": "You carefully reach for the sword, trying not to make any sudden movements that might startle the woman or trigger some unknown reaction. Your eyes remain fixed on the figure, watching for any sign of movement or change. As you grasp the sword's hilt, you can feel a subtle tremor in your hand, as if your body is responding to some primal warning signal. The sword feels cold and heavy in your grasp, its blade smeared with the same mysterious substance as before.\n\nThe woman remains still, her chest rising and falling in a slow, shallow rhythm. Her face is slack, with a faint, pinched look around the eyes that suggests deep fatigue or pain. You can't quite put your finger on it, but there's something almost...paralyzing about her presence, as if she's been drained of life and vitality. You raise the sword, the weight of it familiar in your hand, and take a step back, trying to maintain a safe distance between yourself and the figure.\n\nAs you do, you notice something else – a small, rolled-up parchment clutched in the woman's right hand. It's tightly wrapped, and seems to be tied with a length of faded leather thong. The parchment itself appears to be old, with a yellowed, parchment-like texture that suggests age and wear. You can't help but wonder what secrets it might hold, or what importance it might have in the context of this strange, abandoned figure."
+      }
+    }
+  ]
+}

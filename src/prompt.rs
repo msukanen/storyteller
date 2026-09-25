@@ -9,7 +9,7 @@
 //! to the template it was trained on. `generator.rs` converts this into the
 //! model's actual chat template via `LlamaModel::apply_chat_template`.
 
-use crate::domain::{GameState, StoryEvent};
+use crate::domain::{Character, GameState, StoryEvent};
 
 /// How many recent events to include as context. Local models have finite
 /// context windows, so this is a naive sliding window - swap in
@@ -57,9 +57,24 @@ pub fn build_chat_messages(state: &GameState, player_input: &str) -> Vec<ChatMes
     system.push_str(SYSTEM_PROMPT);
     system.push_str("\n\n");
     system.push_str(&format!("Scene: {}\n", state.scene));
-    if !state.characters.is_empty() {
-        system.push_str("Characters:\n");
-        for c in &state.characters {
+
+    // Call the player's character out explicitly and separately from the
+    // NPC list. Without this, every character reads as just another name
+    // in a flat list, and the model has no way to know which one "you"
+    // refers to - it'll narrate the player's own character as a bystander,
+    // as happened before this was added.
+    if let Some(player) = state.player_character() {
+        system.push_str(&format!(
+            "\nThe player controls {}: {}. Address the player as \"you\" \
+             and narrate {}'s actions, sensations, and dialogue accordingly.\n",
+            player.name, player.description, player.name
+        ));
+    }
+
+    let npcs: Vec<_> = state.characters.iter().filter(|c| !c.is_player).collect();
+    if !npcs.is_empty() {
+        system.push_str("\nOther characters in the scene:\n");
+        for c in npcs {
             system.push_str(&format!("- {}: {}\n", c.name, c.description));
         }
     }
@@ -103,5 +118,27 @@ mod tests {
         let last = messages.last().unwrap();
         assert_eq!(last.role, ChatRole::User);
         assert_eq!(last.content, "I light a torch and step inside.");
+    }
+
+    #[test]
+    fn calls_out_the_player_character_separately_from_npcs() {
+        let mut state = GameState::new("A torchlit cave entrance");
+        state
+            .characters
+            .push(Character::player("Kael", "A cautious ranger"));
+        state
+            .characters
+            .push(Character::new("Old Man Rue", "A hermit who lives nearby"));
+
+        let messages = build_chat_messages(&state, "I look around.");
+        let system = &messages[0].content;
+
+        assert!(system.contains("The player controls Kael"));
+        assert!(system.contains("Address the player as \"you\""));
+        assert!(system.contains("Other characters in the scene:"));
+        assert!(system.contains("Old Man Rue"));
+        // The player's own character shouldn't also show up in the plain
+        // NPC list - that's the ambiguity this whole change exists to fix.
+        assert!(!system.contains("- Kael:"));
     }
 }
