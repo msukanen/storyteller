@@ -4,11 +4,14 @@
 //!   cargo run --release --bin storyteller
 //!   cargo run --release --bin storyteller -- --model models/other.gguf
 //!   cargo run --release --bin storyteller -- --load save.json
+//!   cargo run --release --bin storyteller -- --name Aria
 //!
 //! In-session commands (typed instead of a player action):
-//!   /save [path]   save the session (default: save.json)
-//!   /quit, /exit   leave
-//!   /help          show this list
+//!   /save [path]        save the session (default: save.json)
+//!   /name <new name>    rename your character (only before your first action)
+//!   /desc <new desc>    rewrite your character's description (same limit)
+//!   /quit, /exit        leave
+//!   /help               show this list
 
 use std::io::{self, Write};
 
@@ -17,6 +20,11 @@ use storyteller_core::{Character, LlamaCppGenerator, Result, StorySession};
 const DEFAULT_MODEL_PATH: &str = "models/model.gguf";
 const DEFAULT_CTX_SIZE: u32 = 4096;
 const DEFAULT_SAVE_PATH: &str = "save.json";
+/// Column width narration is wrapped to before printing. Fixed rather than
+/// read from the actual terminal size - detecting that reliably needs a
+/// dependency (e.g. `terminal_size`) for not much payoff in a "simple CLI",
+/// and 80 columns is a safe width almost any terminal can show unwrapped.
+const NARRATION_WRAP_WIDTH: usize = 80;
 
 struct Args {
     model_path: String,
@@ -74,7 +82,7 @@ fn run() -> Result<()> {
             // that's why earlier runs had the model treat Kael as a
             // bystander rather than the character the player controls.
             session.add_character(Character::player(
-                args.name.unwrap_or_else("Kael".to_string()),
+                args.name.unwrap_or_else(|| "Kael".to_string()),
                 "A cautious ranger, low on arrows, more curious than brave",
             ));
             session
@@ -101,24 +109,39 @@ fn run() -> Result<()> {
         }
 
         if let Some(command) = input.strip_prefix('/') {
-            match command.split_whitespace().collect::<Vec<_>>().as_slice() {
-                ["quit"] | ["exit"] => break,
-                ["help"] => print_help(),
-                ["save"] => {
-                    session.save_to_file(DEFAULT_SAVE_PATH)?;
-                    println!("(saved to {DEFAULT_SAVE_PATH})");
-                }
-                ["save", path] => {
+            // Split into the command word and everything after it, rather
+            // than `split_whitespace` - `/desc` and `/name` take free-form
+            // text that may itself contain spaces.
+            let (cmd, rest) = command
+                .split_once(char::is_whitespace)
+                .unwrap_or((command, ""));
+            let rest = rest.trim();
+
+            match cmd {
+                "quit" | "exit" => break,
+                "help" => print_help(),
+                "save" => {
+                    let path = if rest.is_empty() { DEFAULT_SAVE_PATH } else { rest };
                     session.save_to_file(path)?;
                     println!("(saved to {path})");
                 }
+                "name" => set_player_field(&mut session, "name", "name", rest, |player, value| {
+                    player.name = value.to_string();
+                }),
+                "desc" => set_player_field(
+                    &mut session,
+                    "desc",
+                    "description",
+                    rest,
+                    |player, value| player.description = value.to_string(),
+                ),
                 _ => println!("Unknown command - /help for a list."),
             }
             continue;
         }
 
         match session.act(input) {
-            Ok(narration) => println!("\n{narration}\n"),
+            Ok(narration) => println!("\n{}\n", wrap_text(&narration, NARRATION_WRAP_WIDTH)),
             // A single failed generation shouldn't kill the whole session -
             // print the error and let the player try again.
             Err(e) => eprintln!("(generation failed: {e})"),
@@ -128,11 +151,118 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// Backs `/name` and `/desc`: both let the player edit their own character
+/// up until they've actually done something with it, at which point letting
+/// them silently rewrite who they are mid-story would be confusing (and
+/// would desync from whatever the model already narrated about them). After
+/// that point, they'd need to start a fresh session (or hand-edit a save)
+/// instead.
+fn set_player_field(
+    session: &mut StorySession<LlamaCppGenerator>,
+    command: &str,
+    field_name: &str,
+    value: &str,
+    apply: impl FnOnce(&mut Character, &str),
+) {
+    if !session.history().is_empty() {
+        println!("(too late to change your {field_name} - you've already taken your first action)");
+        return;
+    }
+    if value.is_empty() {
+        println!("(usage: /{command} <new {field_name}>)");
+        return;
+    }
+    match session.state_mut().player_character_mut() {
+        Some(player) => {
+            apply(player, value);
+            println!("({field_name} updated)");
+        }
+        None => println!("(no player character to update)"),
+    }
+}
+
+/// Greedy word-wrap: rebuilds each line so words break only at whitespace,
+/// never mid-word, while leaving the text's own line breaks (paragraph
+/// breaks, blank lines) exactly where they were. `println!`ing narration
+/// unwrapped just lets the terminal hard-wrap at the screen edge, which
+/// chops words in half wherever a line happens to end - this re-flows each
+/// paragraph to `width` columns instead.
+fn wrap_text(text: &str, width: usize) -> String {
+    let mut wrapped = String::new();
+
+    for (i, paragraph) in text.split('\n').enumerate() {
+        if i > 0 {
+            wrapped.push('\n');
+        }
+
+        let mut line_len = 0;
+        for (j, word) in paragraph.split_whitespace().enumerate() {
+            let word_len = word.chars().count();
+            if j > 0 {
+                if line_len + 1 + word_len > width {
+                    wrapped.push('\n');
+                    line_len = 0;
+                } else {
+                    wrapped.push(' ');
+                    line_len += 1;
+                }
+            }
+            wrapped.push_str(word);
+            line_len += word_len;
+        }
+    }
+
+    wrapped
+}
+
 fn print_help() {
     println!(
         "\nCommands:\n  \
-         /save [path]   save the session (default: {DEFAULT_SAVE_PATH})\n  \
-         /quit, /exit   leave\n  \
-         /help          show this list\n"
+         /save [path]       save the session (default: {DEFAULT_SAVE_PATH})\n  \
+         /name <new name>   rename your character (only before your first action)\n  \
+         /desc <new desc>   rewrite your character's description (same limit)\n  \
+         /quit, /exit       leave\n  \
+         /help              show this list\n"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_without_ever_splitting_a_word() {
+        let text = "The torchlight flickers across damp stone as you creep deeper into the cave.";
+        let wrapped = wrap_text(text, 20);
+
+        for line in wrapped.lines() {
+            assert!(
+                line.chars().count() <= 20,
+                "line exceeded width: {line:?}"
+            );
+        }
+        // Re-joining with spaces should reproduce the original words, in
+        // order - i.e. wrapping only inserted line breaks, never touched
+        // the words themselves.
+        let rejoined: Vec<&str> = wrapped.split_whitespace().collect();
+        let original: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(rejoined, original);
+    }
+
+    #[test]
+    fn preserves_paragraph_breaks() {
+        let text = "First paragraph here.\n\nSecond paragraph, right after a blank line.";
+        let wrapped = wrap_text(text, 80);
+
+        assert!(wrapped.contains("First paragraph here.\n\nSecond paragraph"));
+    }
+
+    #[test]
+    fn leaves_a_word_longer_than_the_width_intact() {
+        // A single word that can't fit even alone on a line is left as-is
+        // rather than being torn apart - the whole point is to never split
+        // mid-word.
+        let wrapped = wrap_text("supercalifragilisticexpialidocious", 10);
+        assert_eq!(wrapped, "supercalifragilisticexpialidocious");
+    }
 }

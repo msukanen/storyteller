@@ -84,6 +84,13 @@ impl<G: StoryGenerator> StorySession<G> {
         &self.state
     }
 
+    /// Mutable access to the current state - for callers that want to edit
+    /// the scene, characters, or flags directly (e.g. a CLI letting the
+    /// player rename their character) rather than through `act`.
+    pub fn state_mut(&mut self) -> &mut GameState {
+        &mut self.state
+    }
+
     /// Serialize the session's state (not the generator - reconstruct that
     /// separately on load, since it may hold an open model/context) to
     /// JSON, e.g. for writing to a save file.

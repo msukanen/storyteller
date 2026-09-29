@@ -12,7 +12,24 @@ pub struct Character {
     pub description: String,
     pub traits: Vec<String>,
     pub inventory: Vec<String>,
+    /// Numeric attributes (strength, HP, whatever a given story's mechanics
+    /// call for) - e.g. `"strength" -> 14`.
     pub stats: std::collections::HashMap<String, i32>,
+    /// Free-form string attributes that don't fit `stats`' numeric mold -
+    /// gender, species, body type, and so on. Deliberately open-ended
+    /// rather than a fixed set of fields: a GM engine has to handle
+    /// anything from "a grizzled dwarf" to settings with no concept of
+    /// gender at all, and a hardcoded enum would bake in an assumption
+    /// about what categories exist. Two keys get special treatment
+    /// elsewhere: `"pronouns"` (e.g. `"she/her"`, `"they/them"`) is surfaced
+    /// directly in the system prompt by `prompt.rs`, so the model doesn't
+    /// have to guess them from `description` - the same class of ambiguity
+    /// that `is_player` exists to resolve for "who is you". Everything else
+    /// here is purely for your own game logic (e.g. equipment tables) to
+    /// look up by whatever key it needs. `#[serde(default)]` for the same
+    /// old-save-file reason as `is_player`.
+    #[serde(default)]
+    pub attributes: std::collections::HashMap<String, String>,
     /// Marks this as the character the player controls - i.e. who "you"
     /// refers to in narration. Without this, the model has no way to tell
     /// the player's own character apart from an NPC in the scene, and will
@@ -35,6 +52,7 @@ impl Character {
             traits: Vec::new(),
             inventory: Vec::new(),
             stats: std::collections::HashMap::new(),
+            attributes: std::collections::HashMap::new(),
             is_player: false,
         }
     }
@@ -46,6 +64,14 @@ impl Character {
             is_player: true,
             ..Self::new(name, description)
         }
+    }
+
+    /// Chainable setter for a free-form attribute, e.g.
+    /// `Character::player("Kael", "...").with_attribute("pronouns", "he/him")`.
+    /// Overwrites any existing value for the same key.
+    pub fn with_attribute(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.attributes.insert(key.into(), value.into());
+        self
     }
 }
 
@@ -99,6 +125,13 @@ impl GameState {
     /// hand-edited save data), this returns the first.
     pub fn player_character(&self) -> Option<&Character> {
         self.characters.iter().find(|c| c.is_player)
+    }
+
+    /// Mutable access to the player's character - e.g. for a "name your
+    /// character" or "describe yourself" prompt before play starts. See
+    /// `player_character` for the "first match wins" caveat.
+    pub fn player_character_mut(&mut self) -> Option<&mut Character> {
+        self.characters.iter_mut().find(|c| c.is_player)
     }
 
     /// Returns the most recent `n` events - useful for building a bounded

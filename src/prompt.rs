@@ -48,6 +48,18 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// `" (she/her)"`-style suffix for a character listing, if the character has
+/// a `"pronouns"` attribute set - stated directly rather than left for the
+/// model to guess from `description`, the same class of fix as `is_player`.
+/// Empty string (no parens at all) when unset, so listings stay unchanged
+/// for characters that don't carry the attribute.
+fn pronoun_suffix(character: &Character) -> String {
+    match character.attributes.get("pronouns") {
+        Some(pronouns) => format!(" ({pronouns})"),
+        None => String::new(),
+    }
+}
+
 /// Build the message list sent to the model: one system message (scene +
 /// characters + GM instructions), the recent history as alternating
 /// user/assistant turns, and the player's latest input as the final user
@@ -65,9 +77,12 @@ pub fn build_chat_messages(state: &GameState, player_input: &str) -> Vec<ChatMes
     // as happened before this was added.
     if let Some(player) = state.player_character() {
         system.push_str(&format!(
-            "\nThe player controls {}: {}. Address the player as \"you\" \
+            "\nThe player controls {}{}: {}. Address the player as \"you\" \
              and narrate {}'s actions, sensations, and dialogue accordingly.\n",
-            player.name, player.description, player.name
+            player.name,
+            pronoun_suffix(player),
+            player.description,
+            player.name
         ));
     }
 
@@ -75,7 +90,12 @@ pub fn build_chat_messages(state: &GameState, player_input: &str) -> Vec<ChatMes
     if !npcs.is_empty() {
         system.push_str("\nOther characters in the scene:\n");
         for c in npcs {
-            system.push_str(&format!("- {}: {}\n", c.name, c.description));
+            system.push_str(&format!(
+                "- {}{}: {}\n",
+                c.name,
+                pronoun_suffix(c),
+                c.description
+            ));
         }
     }
 
@@ -140,5 +160,29 @@ mod tests {
         // The player's own character shouldn't also show up in the plain
         // NPC list - that's the ambiguity this whole change exists to fix.
         assert!(!system.contains("- Kael:"));
+    }
+
+    #[test]
+    fn states_pronouns_directly_when_set_and_omits_them_when_not() {
+        let mut state = GameState::new("A torchlit cave entrance");
+        state.characters.push(
+            Character::player("Kael", "A cautious ranger").with_attribute("pronouns", "he/him"),
+        );
+        state.characters.push(
+            Character::new("Aada", "A skittish herbalist").with_attribute("pronouns", "she/her"),
+        );
+        state
+            .characters
+            .push(Character::new("Old Man Rue", "A hermit who lives nearby"));
+
+        let messages = build_chat_messages(&state, "I look around.");
+        let system = &messages[0].content;
+
+        assert!(system.contains("Kael (he/him):"));
+        assert!(system.contains("- Aada (she/her):"));
+        // No `"pronouns"` attribute on Rue - his listing shouldn't grow a
+        // stray empty `()`.
+        assert!(system.contains("- Old Man Rue:"));
+        assert!(!system.contains("Old Man Rue ("));
     }
 }
