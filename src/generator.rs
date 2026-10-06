@@ -13,18 +13,75 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 
+use crate::changes::StateDelta;
+use crate::checks::{ActionCheck, CheckOutcome};
 use crate::domain::GameState;
 use crate::error::{Result, StoryError};
+use crate::prompt::ChatMessage;
 
 /// Anything that can turn the current game state + a player's input into
 /// the next beat of narration.
 pub trait StoryGenerator {
-    fn generate(&mut self, state: &GameState, player_input: &str) -> Result<String>;
+    /// Produce the next beat of narration. `check` is the game's ruling on
+    /// the player's attempt (see `assess_action`), if there was one -
+    /// generators must narrate it as given: a failed attempt can't succeed
+    /// in the story.
+    fn generate(
+        &mut self,
+        state: &GameState,
+        player_input: &str,
+        check: Option<&CheckOutcome>,
+    ) -> Result<String>;
+
+    /// Referee the player's action *before* it is narrated: which of the
+    /// character's stats does it depend on, and how hard is it? The default
+    /// proposes no check, so generators that don't referee (like
+    /// `MockGenerator`) need not implement it. The result is only a
+    /// proposal - `ActionCheck::resolve` compares it to the real stats and
+    /// decides the outcome.
+    fn assess_action(&mut self, _state: &GameState, _player_input: &str) -> Result<ActionCheck> {
+        Ok(ActionCheck::default())
+    }
+
+    /// Report which items changed hands (and which objects entered or left
+    /// the scene) as a result of a turn, given the player's input and the
+    /// narration `generate` just produced. The default reports no changes,
+    /// so generators that don't track items (like `MockGenerator`) need not
+    /// implement it. The result is only a *proposal* - `StateDelta::apply_to`
+    /// validates it against the real game state.
+    fn extract_changes(
+        &mut self,
+        _state: &GameState,
+        _player_input: &str,
+        _narration: &str,
+    ) -> Result<StateDelta> {
+        Ok(StateDelta::default())
+    }
 }
 
 impl<T: StoryGenerator + ?Sized> StoryGenerator for Box<T> {
-    fn generate(&mut self, state: &GameState, player_input: &str) -> Result<String> {
-        (**self).generate(state, player_input)
+    fn generate(
+        &mut self,
+        state: &GameState,
+        player_input: &str,
+        check: Option<&CheckOutcome>,
+    ) -> Result<String> {
+        (**self).generate(state, player_input, check)
+    }
+
+    // Must be forwarded explicitly: without these, a boxed generator would
+    // silently fall back to the trait's no-op defaults.
+    fn assess_action(&mut self, state: &GameState, player_input: &str) -> Result<ActionCheck> {
+        (**self).assess_action(state, player_input)
+    }
+
+    fn extract_changes(
+        &mut self,
+        state: &GameState,
+        player_input: &str,
+        narration: &str,
+    ) -> Result<StateDelta> {
+        (**self).extract_changes(state, player_input, narration)
     }
 }
 
@@ -35,7 +92,12 @@ impl<T: StoryGenerator + ?Sized> StoryGenerator for Box<T> {
 pub struct MockGenerator;
 
 impl StoryGenerator for MockGenerator {
-    fn generate(&mut self, _state: &GameState, player_input: &str) -> Result<String> {
+    fn generate(
+        &mut self,
+        _state: &GameState,
+        player_input: &str,
+        _check: Option<&CheckOutcome>,
+    ) -> Result<String> {
         Ok(format!("[mock narration in response to: \"{player_input}\"]"))
     }
 }
@@ -60,6 +122,13 @@ impl Default for SamplingParams {
         }
     }
 }
+
+/// Token budget for the item-change extraction pass. Its output is a small
+/// JSON object, so this is far below the narration budget.
+const EXTRACTION_MAX_TOKENS: usize = 160;
+
+/// Token budget for the pre-narration referee pass - one tiny JSON object.
+const ASSESSMENT_MAX_TOKENS: usize = 48;
 
 /// Local-model backend built on `llama-cpp-2` (checked against 0.1.156's
 /// actual API - see the crate's docs.rs page if you land on a different
@@ -146,94 +215,173 @@ impl LlamaCppGenerator {
 }
 
 impl StoryGenerator for LlamaCppGenerator {
-    fn generate(&mut self, state: &GameState, player_input: &str) -> Result<String> {
-        let messages = crate::prompt::build_chat_messages(state, player_input);
-        let max_tokens = self.sampling.max_tokens;
+    fn generate(
+        &mut self,
+        state: &GameState,
+        player_input: &str,
+        check: Option<&CheckOutcome>,
+    ) -> Result<String> {
+        let messages = crate::prompt::build_chat_messages(state, player_input, check);
+        run_completion(
+            &mut self.inner,
+            &mut self.decoder,
+            &mut self.sampler,
+            messages,
+            self.sampling.max_tokens,
+            "narration",
+        )
+    }
 
-        // Convert our backend-agnostic messages into llama-cpp-2's type,
-        // then let the model apply its own chat template. This is what
-        // lets an instruct model reliably emit an end-of-turn token instead
-        // of rambling to `max_tokens` every response.
-        let llama_messages: std::result::Result<Vec<LlamaChatMessage>, _> = messages
-            .into_iter()
-            .map(|m| LlamaChatMessage::new(m.role.as_str().to_string(), m.content))
-            .collect();
-        let llama_messages = llama_messages.map_err(|e| StoryError::Prompt(e.to_string()))?;
+    fn assess_action(&mut self, state: &GameState, player_input: &str) -> Result<ActionCheck> {
+        let messages = crate::prompt::build_assessment_messages(state, player_input);
 
-        self.inner.with_mut(|fields| {
-            let model = fields.model;
-            let ctx = fields.context;
+        // Greedy decoding: a ruling should be deterministic, not creative.
+        let mut greedy = LlamaSampler::greedy();
+        let raw = run_completion(
+            &mut self.inner,
+            &mut self.decoder,
+            &mut greedy,
+            messages,
+            ASSESSMENT_MAX_TOKENS,
+            "action assessment",
+        )?;
 
-            let tmpl = model
-                .chat_template(None)
-                .map_err(|e| StoryError::Prompt(e.to_string()))?;
-            let prompt = model
-                .apply_chat_template(&tmpl, &llama_messages, true)
-                .map_err(|e| StoryError::Prompt(e.to_string()))?;
+        match ActionCheck::parse_lenient(&raw) {
+            Some(check) => Ok(check),
+            None => {
+                // Not fatal: the action is simply narrated without a check.
+                eprintln!("[debug] could not parse an action check from model output: {raw:?}");
+                Ok(ActionCheck::default())
+            }
+        }
+    }
 
-            let tokens = model
-                .str_to_token(&prompt, AddBos::Always)
-                .map_err(|e| StoryError::Prompt(e.to_string()))?;
+    fn extract_changes(
+        &mut self,
+        state: &GameState,
+        player_input: &str,
+        narration: &str,
+    ) -> Result<StateDelta> {
+        let messages = crate::prompt::build_extraction_messages(state, player_input, narration);
 
-            // Each call re-decodes the full prompt (scene + bounded history
-            // + this input) from scratch rather than incrementally
-            // extending the previous turn's KV cache, so start from a clean
-            // cache each time. This is simpler and always correct; reusing
-            // the cache across turns is a valid future optimization but
-            // requires tracking which prefix is still shared turn-to-turn.
-            ctx.clear_kv_cache();
+        // Greedy decoding: unlike narration, extraction should be
+        // deterministic rather than creative.
+        let mut greedy = LlamaSampler::greedy();
+        let raw = run_completion(
+            &mut self.inner,
+            &mut self.decoder,
+            &mut greedy,
+            messages,
+            EXTRACTION_MAX_TOKENS,
+            "state extraction",
+        )?;
 
-            // Feed the whole prompt through in one batch, then decode one
-            // new token at a time - this is the standard llama.cpp
-            // prompt-processing + generation-loop split.
-            let mut batch = LlamaBatch::new(tokens.len().max(512), 1);
+        match StateDelta::parse_lenient(&raw) {
+            Some(delta) => Ok(delta),
+            None => {
+                // Not fatal: the story carries on, just without inventory
+                // updates for this turn.
+                eprintln!("[debug] could not parse state changes from model output: {raw:?}");
+                Ok(StateDelta::default())
+            }
+        }
+    }
+}
+
+/// One chat-templated completion: render `messages` through the model's own
+/// chat template, decode the prompt, then sample up to `max_tokens` tokens
+/// with `sampler` until the model signals end-of-generation. Shared by the
+/// narration pass and the item-extraction pass, which differ only in
+/// prompt, sampler and budget. `purpose` only labels the debug message.
+fn run_completion(
+    inner: &mut ModelAndContextInner,
+    decoder: &mut Decoder,
+    sampler: &mut LlamaSampler,
+    messages: Vec<ChatMessage>,
+    max_tokens: usize,
+    purpose: &str,
+) -> Result<String> {
+    // Convert our backend-agnostic messages into llama-cpp-2's type, then
+    // let the model apply its own chat template. This is what lets an
+    // instruct model reliably emit an end-of-turn token instead of rambling
+    // to `max_tokens` every response.
+    let llama_messages: std::result::Result<Vec<LlamaChatMessage>, _> = messages
+        .into_iter()
+        .map(|m| LlamaChatMessage::new(m.role.as_str().to_string(), m.content))
+        .collect();
+    let llama_messages = llama_messages.map_err(|e| StoryError::Prompt(e.to_string()))?;
+
+    inner.with_mut(|fields| {
+        let model = fields.model;
+        let ctx = fields.context;
+
+        let tmpl = model
+            .chat_template(None)
+            .map_err(|e| StoryError::Prompt(e.to_string()))?;
+        let prompt = model
+            .apply_chat_template(&tmpl, &llama_messages, true)
+            .map_err(|e| StoryError::Prompt(e.to_string()))?;
+
+        let tokens = model
+            .str_to_token(&prompt, AddBos::Always)
+            .map_err(|e| StoryError::Prompt(e.to_string()))?;
+
+        // Each call re-decodes the full prompt from scratch rather than
+        // incrementally extending a previous KV cache, so start from a clean
+        // cache each time. This is simpler and always correct; reusing the
+        // cache across turns is a valid future optimization but requires
+        // tracking which prefix is still shared turn-to-turn.
+        ctx.clear_kv_cache();
+
+        // Feed the whole prompt through in one batch, then decode one new
+        // token at a time - this is the standard llama.cpp
+        // prompt-processing + generation-loop split.
+        let mut batch = LlamaBatch::new(tokens.len().max(512), 1);
+        batch
+            .add_sequence(&tokens, 0, false)
+            .map_err(|e| StoryError::Inference(e.to_string()))?;
+        ctx.decode(&mut batch)
+            .map_err(|e| StoryError::Inference(e.to_string()))?;
+
+        let mut n_past = tokens.len() as i32;
+        let mut output = String::new();
+        let mut hit_eog = false;
+
+        for _ in 0..max_tokens {
+            let token = sampler.sample(ctx, batch.n_tokens() - 1);
+            sampler.accept(token);
+
+            if model.is_eog_token(token) {
+                hit_eog = true;
+                break;
+            }
+
+            let piece = model
+                .token_to_piece(token, &mut *decoder, false, None)
+                .map_err(|e| StoryError::Inference(e.to_string()))?;
+            output.push_str(&piece);
+
+            batch.clear();
             batch
-                .add_sequence(&tokens, 0, false)
+                .add(token, n_past, &[0], true)
                 .map_err(|e| StoryError::Inference(e.to_string()))?;
             ctx.decode(&mut batch)
                 .map_err(|e| StoryError::Inference(e.to_string()))?;
+            n_past += 1;
+        }
 
-            let mut n_past = tokens.len() as i32;
-            let mut output = String::new();
-            let mut hit_eog = false;
+        // Cheap diagnostic: tells you whether a cut-off response is because
+        // the model genuinely didn't stop (worth investigating the chat
+        // template / is_eog_token) or just ran past the token budget (worth
+        // raising the budget or tightening the prompt's length instruction).
+        if !hit_eog {
+            eprintln!(
+                "[debug] {purpose} hit the {max_tokens}-token budget without an end-of-generation token"
+            );
+        }
 
-            for _ in 0..max_tokens {
-                let token = self.sampler.sample(ctx, batch.n_tokens() - 1);
-                self.sampler.accept(token);
-
-                if model.is_eog_token(token) {
-                    hit_eog = true;
-                    break;
-                }
-
-                let piece = model
-                    .token_to_piece(token, &mut self.decoder, false, None)
-                    .map_err(|e| StoryError::Inference(e.to_string()))?;
-                output.push_str(&piece);
-
-                batch.clear();
-                batch
-                    .add(token, n_past, &[0], true)
-                    .map_err(|e| StoryError::Inference(e.to_string()))?;
-                ctx.decode(&mut batch)
-                    .map_err(|e| StoryError::Inference(e.to_string()))?;
-                n_past += 1;
-            }
-
-            // Cheap diagnostic: tells you whether a cut-off response is
-            // because the model genuinely didn't stop (worth investigating
-            // the chat template / is_eog_token) or just ran past the token
-            // budget (worth raising `sampling.max_tokens` or tightening the
-            // system prompt's length instruction instead).
-            if !hit_eog {
-                eprintln!(
-                    "[debug] generation hit the {max_tokens}-token budget without an end-of-generation token"
-                );
-            }
-
-            Ok(output.trim().to_string())
-        })
-    }
+        Ok(output.trim().to_string())
+    })
 }
 
 /// A quick-and-dirty random seed for the `dist` sampler, so consecutive runs

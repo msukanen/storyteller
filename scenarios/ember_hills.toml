@@ -1,0 +1,37 @@
+# Example scenario. Start it with:
+#   cargo run --release --bin storyteller -- --scenario scenarios/ember_hills.toml
+#
+# Only `scene` and `[player]` (with `name` and `description`) are required.
+
+scene = "A torchlit cave entrance deep in the Ember Hills"
+
+# Notable objects present from the start: things the player can pick up or
+# use. The narrator's new discoveries get added automatically during play.
+objects = ["wall torches"]
+
+# Free-form world flags that can influence narration.
+[flags]
+time_of_day = "dusk"
+
+[player]
+name = "Kael"
+description = "A cautious ranger, low on arrows, more curious than brave"
+traits = ["cautious", "curious"]
+inventory = ["shortbow", "three arrows", "hunting knife"]
+
+# Free-form text attributes. `pronouns` is stated directly to the model.
+[player.attributes]
+pronouns = "he/him"
+
+# Numeric attributes.
+[player.stats]
+strength = 12
+agility = 15
+
+# Zero or more NPCs; repeat the [[npcs]] block for each.
+[[npcs]]
+name = "Old Man Rue"
+description = "A hermit who lives nearby and knows the cave's rumors"
+
+[npcs.attributes]
+pronouns = "he/him"

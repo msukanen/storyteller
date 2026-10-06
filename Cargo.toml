@@ -7,8 +7,12 @@ description = "A local-LLM-powered storyteller / game master engine"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
+thiserror = "2.0.20"
 anyhow = "1"
+
+# Hand-written scenario files (scene + characters) - TOML over JSON for
+# comments and multi-line strings. Saves stay JSON.
+toml = "0.8"
 
 # Local LLM inference backend. Swap for `candle-core` / `candle-transformers`
 # if you'd rather avoid the C++ FFI dependency of llama.cpp.
@@ -26,6 +30,3 @@ encoding_rs = "0.8"
 [[example]]
 name = "play"
 path = "examples/play.rs"
-
-[badges]
-maintenance = { status = "experimental" }

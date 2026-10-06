@@ -5,17 +5,26 @@
 //!   cargo run --release --bin storyteller -- --model models/other.gguf
 //!   cargo run --release --bin storyteller -- --load save.json
 //!   cargo run --release --bin storyteller -- --name Aria
+//!   cargo run --release --bin storyteller -- --scenario scenarios/ember_hills.toml
+//!
+//! `--scenario` and `--name` only apply to a fresh session; `--load` restores
+//! the saved state as-is.
 //!
 //! In-session commands (typed instead of a player action):
 //!   /save [path]        save the session (default: save.json)
 //!   /name <new name>    rename your character (only before your first action)
 //!   /desc <new desc>    rewrite your character's description (same limit)
+//!   /gender <gender>    set your character's gender (same limit)
+//!   /pronouns <p/p>     set pronouns, e.g. she/her (same limit)
+//!   /inv                show what you're carrying and what's in the scene
 //!   /quit, /exit        leave
 //!   /help               show this list
 
 use std::io::{self, Write};
 
-use storyteller_core::{Character, LlamaCppGenerator, Result, StorySession};
+use storyteller_core::{
+    AppliedChanges, Character, LlamaCppGenerator, Result, Scenario, StorySession,
+};
 
 const DEFAULT_MODEL_PATH: &str = "models/model.gguf";
 const DEFAULT_CTX_SIZE: u32 = 4096;
@@ -29,12 +38,14 @@ const NARRATION_WRAP_WIDTH: usize = 80;
 struct Args {
     model_path: String,
     load_path: Option<String>,
+    scenario_path: Option<String>,
     name: Option<String>,
 }
 
 fn parse_args() -> Args {
     let mut model_path = DEFAULT_MODEL_PATH.to_string();
     let mut load_path = None;
+    let mut scenario_path = None;
     let mut name = None;
 
     let mut args = std::env::args().skip(1);
@@ -42,6 +53,7 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "--model" => model_path = args.next().unwrap_or(model_path),
             "--load" => load_path = args.next(),
+            "--scenario" => scenario_path = args.next(),
             "--name" => name = args.next(),
             other => eprintln!("(ignoring unrecognized argument: {other})"),
         }
@@ -50,6 +62,7 @@ fn parse_args() -> Args {
     Args {
         model_path,
         load_path,
+        scenario_path,
         name,
     }
 }
@@ -73,19 +86,20 @@ fn run() -> Result<()> {
             StorySession::load_from_file(load_path, generator)?
         }
         None => {
-            let mut session = StorySession::new(
-                "A torchlit cave entrance deep in the Ember Hills",
-                generator,
-            );
-            // `Character::player` marks Kael as who "you" refers to in
-            // narration. Plain `Character::new` builds an NPC instead -
-            // that's why earlier runs had the model treat Kael as a
-            // bystander rather than the character the player controls.
-            session.add_character(Character::player(
-                args.name.unwrap_or_else(|| "Kael".to_string()),
-                "A cautious ranger, low on arrows, more curious than brave",
-            ));
-            session
+            let mut scenario = match &args.scenario_path {
+                Some(path) => {
+                    println!("Loading scenario from {path}...");
+                    Scenario::from_file(path)?
+                }
+                None => Scenario::default(),
+            };
+            // `--name` overrides whatever name the scenario gave the player.
+            if let Some(name) = args.name {
+                scenario.player.name = name;
+            }
+            // `into_session` marks the scenario's player via
+            // `Character::player`, so "you" resolves to them in narration.
+            scenario.into_session(generator)
         }
     };
 
@@ -120,6 +134,7 @@ fn run() -> Result<()> {
             match cmd {
                 "quit" | "exit" => break,
                 "help" => print_help(),
+                "inv" | "inventory" | "i" => print_inventory(&session),
                 "save" => {
                     let path = if rest.is_empty() { DEFAULT_SAVE_PATH } else { rest };
                     session.save_to_file(path)?;
@@ -135,13 +150,35 @@ fn run() -> Result<()> {
                     rest,
                     |player, value| player.description = value.to_string(),
                 ),
+                "gender" => set_player_field(&mut session, "gender", "gender", rest, |player, value| {
+                    player.attributes.insert("gender".to_string(), value.to_string());
+                }),
+                "pronouns" => {
+                    set_player_field(&mut session, "pronouns", "pronouns", rest, |player, value| {
+                        player.attributes.insert("pronouns".to_string(), value.to_string());
+                    })
+                }
                 _ => println!("Unknown command - /help for a list."),
             }
             continue;
         }
 
-        match session.act(input) {
-            Ok(narration) => println!("\n{}\n", wrap_text(&narration, NARRATION_WRAP_WIDTH)),
+        match session.act_detailed(input) {
+            Ok(turn) => {
+                println!("\n{}\n", wrap_text(&turn.narration, NARRATION_WRAP_WIDTH));
+                print_changes(&turn.changes);
+                // The narration is fine either way; this only means this
+                // turn's inventory updates were skipped.
+                if let Some(e) = &turn.extraction_error {
+                    eprintln!("(couldn't update items this turn: {e})");
+                }
+                // Likewise: the action was narrated, just without a stat
+                // check. (The check's own result stays hidden - the story
+                // conveys success or failure.)
+                if let Some(e) = &turn.check_error {
+                    eprintln!("(couldn't referee this action: {e})");
+                }
+            }
             // A single failed generation shouldn't kill the whole session -
             // print the error and let the player try again.
             Err(e) => eprintln!("(generation failed: {e})"),
@@ -215,12 +252,45 @@ fn wrap_text(text: &str, width: usize) -> String {
     wrapped
 }
 
+/// One short line per inventory change after a turn: `(+ wall torch)` for
+/// something picked up, `(- arrow)` for something lost. Making changes
+/// visible matters because the item tracking is a model's reading of the
+/// narration - when it misses or invents something, you should see it.
+fn print_changes(changes: &AppliedChanges) {
+    for item in &changes.gained {
+        println!("(+ {item})");
+    }
+    for item in &changes.lost {
+        println!("(- {item})");
+    }
+    if !changes.gained.is_empty() || !changes.lost.is_empty() {
+        println!();
+    }
+}
+
+fn print_inventory(session: &StorySession<LlamaCppGenerator>) {
+    let state = session.state();
+    let carrying = match state.player_character() {
+        Some(player) if !player.inventory.is_empty() => player.inventory.join(", "),
+        _ => "nothing".to_string(),
+    };
+    let in_scene = if state.scene_objects.is_empty() {
+        "nothing noted".to_string()
+    } else {
+        state.scene_objects.join(", ")
+    };
+    println!("\nCarrying: {carrying}\nIn the scene: {in_scene}\n");
+}
+
 fn print_help() {
     println!(
         "\nCommands:\n  \
          /save [path]       save the session (default: {DEFAULT_SAVE_PATH})\n  \
          /name <new name>   rename your character (only before your first action)\n  \
          /desc <new desc>   rewrite your character's description (same limit)\n  \
+         /gender <gender>   set your character's gender (same limit)\n  \
+         /pronouns <p/p>    set pronouns, e.g. she/her (same limit)\n  \
+         /inv               show what you're carrying and what's in the scene\n  \
          /quit, /exit       leave\n  \
          /help              show this list\n"
     );

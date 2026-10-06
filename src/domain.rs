@@ -100,6 +100,14 @@ impl StoryEvent {
 pub struct GameState {
     pub scene: String,
     pub characters: Vec<Character>,
+    /// Notable physical objects currently in the scene that a character
+    /// could pick up or use (e.g. "wall torches", "rusty key"). This is what
+    /// makes picking things up checkable: an item the narrator never put in
+    /// the scene can't simply be claimed by the player. Kept up to date by
+    /// the per-turn change extraction (see `changes.rs`).
+    /// `#[serde(default)]` so older save files without it still load.
+    #[serde(default)]
+    pub scene_objects: Vec<String>,
     /// Free-form world flags (e.g. "door_unlocked" -> "true") for tracking
     /// state that affects narration without a rigid schema.
     pub flags: std::collections::HashMap<String, String>,
@@ -111,6 +119,7 @@ impl GameState {
         Self {
             scene: scene.into(),
             characters: Vec::new(),
+            scene_objects: Vec::new(),
             flags: std::collections::HashMap::new(),
             history: Vec::new(),
         }

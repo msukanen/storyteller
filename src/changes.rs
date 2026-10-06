@@ -1,0 +1,435 @@
+//! Structured world-state changes extracted from a turn, and the rules for
+//! applying them.
+//!
+//! Player input is free-form ("I yank a torch off the wall and shove it in
+//! my belt"), so no keyword matching can reliably turn it into inventory
+//! changes. Instead, after the narrator responds, a second small model call
+//! reads the player's action plus the narration and reports what changed as
+//! a `StateDelta`. The model only *proposes*; `StateDelta::apply_to` is plain
+//! Rust that validates each proposal against the actual game state, so a
+//! misreading by the model can't, say, hand the player an item the scene
+//! never contained.
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::domain::GameState;
+
+/// Models occasionally run away with a list; nothing sensible needs more
+/// than a handful of changes in a single turn.
+const MAX_ITEMS_PER_FIELD: usize = 8;
+
+/// Upper bound on tracked scene objects, so the narration prompt can't grow
+/// without limit over a long session. Oldest entries are dropped first.
+const MAX_SCENE_OBJECTS: usize = 24;
+
+/// What the extraction pass reports changed during one turn. Every field
+/// defaults to empty, and `null` is treated as empty, because small models
+/// are inconsistent about both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateDelta {
+    /// Notable objects the narration newly introduced to the scene.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub scene_added: Vec<String>,
+    /// Items the player's character now has in their possession.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub gained: Vec<String>,
+    /// Items the player's character no longer has.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub lost: Vec<String>,
+    /// Objects that are no longer in the scene.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub scene_removed: Vec<String>,
+}
+
+fn null_as_empty<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+impl StateDelta {
+    /// Pull a `StateDelta` out of raw model output. Models like to wrap JSON
+    /// in a sentence or a code fence, so this takes everything from the
+    /// first `{` to the last `}` and parses that. `None` if there's no
+    /// parseable JSON object in the text.
+    pub fn parse_lenient(raw: &str) -> Option<Self> {
+        let start = raw.find('{')?;
+        let end = raw.rfind('}')?;
+        if end < start {
+            return None;
+        }
+        serde_json::from_str(&raw[start..=end]).ok()
+    }
+
+    /// Validate this delta against `state` and apply what holds up.
+    ///
+    /// Rules, in order:
+    /// - `scene_added`: objects join the scene (unless one already matches).
+    /// - `gained`: only applied if the item matches an object in the scene
+    ///   *and* the session has a player character. Taking a singular
+    ///   object ("rusty key") removes it from the scene; taking one of a
+    ///   plural ("wall torches") leaves the rest.
+    /// - `lost`: only applied if the player actually carries a matching
+    ///   item - you can't lose what you don't have.
+    /// - `scene_removed`: matching objects leave the scene, except ones the
+    ///   player just took this turn (`gained` already handled those).
+    ///
+    /// Anything that fails validation is reported in `rejected` rather than
+    /// applied.
+    pub fn apply_to(&self, state: &mut GameState) -> AppliedChanges {
+        let mut applied = AppliedChanges::default();
+
+        for name in clean(&self.scene_added) {
+            // People aren't objects: a character mentioned in the narration
+            // must not become something that can be picked up.
+            if is_character(state, &name) {
+                applied.rejected.push(name);
+                continue;
+            }
+            if !state.scene_objects.iter().any(|o| names_match(o, &name)) {
+                state.scene_objects.push(name.clone());
+            }
+            applied.scene_added.push(name);
+        }
+        while state.scene_objects.len() > MAX_SCENE_OBJECTS {
+            state.scene_objects.remove(0);
+        }
+
+        for name in clean(&self.gained) {
+            if is_character(state, &name) {
+                applied.rejected.push(name);
+                continue;
+            }
+            let Some(idx) = state
+                .scene_objects
+                .iter()
+                .position(|o| names_match(o, &name))
+            else {
+                applied.rejected.push(name);
+                continue;
+            };
+            let Some(player) = state.player_character_mut() else {
+                applied.rejected.push(name);
+                continue;
+            };
+            player.inventory.push(name.clone());
+            applied.gained.push(name);
+            if !looks_plural(&state.scene_objects[idx]) {
+                state.scene_objects.remove(idx);
+            }
+        }
+
+        for name in clean(&self.lost) {
+            let removed = state.player_character_mut().and_then(|player| {
+                let pos = player.inventory.iter().position(|i| names_match(i, &name))?;
+                Some(player.inventory.remove(pos))
+            });
+            match removed {
+                Some(item) => applied.lost.push(item),
+                None => applied.rejected.push(name),
+            }
+        }
+
+        for name in clean(&self.scene_removed) {
+            // Skip objects the player just took: the `gained` rules above
+            // already decided what happens to those (a singular object left
+            // the scene, a plural one like "wall torches" deliberately
+            // stayed). Models tend to list a taken object here as well, and
+            // honoring that would wipe out the rest of a plural.
+            if applied.gained.iter().any(|g| names_match(g, &name)) {
+                continue;
+            }
+            let before = state.scene_objects.len();
+            state.scene_objects.retain(|o| !names_match(o, &name));
+            if state.scene_objects.len() < before {
+                applied.scene_removed.push(name);
+            }
+        }
+
+        applied
+    }
+}
+
+/// What `apply_to` actually did, for frontends that want to show it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppliedChanges {
+    /// Items added to the player's inventory.
+    pub gained: Vec<String>,
+    /// Items removed from the player's inventory (named as they were
+    /// stored, e.g. "three arrows" even if the model said "arrow").
+    pub lost: Vec<String>,
+    pub scene_added: Vec<String>,
+    pub scene_removed: Vec<String>,
+    /// Proposed changes that failed validation (e.g. gaining something that
+    /// was never in the scene). Not applied.
+    pub rejected: Vec<String>,
+}
+
+impl AppliedChanges {
+    /// True if nothing was applied (rejections don't count).
+    pub fn is_empty(&self) -> bool {
+        self.gained.is_empty()
+            && self.lost.is_empty()
+            && self.scene_added.is_empty()
+            && self.scene_removed.is_empty()
+    }
+}
+
+/// Does `name` refer to one of the session's characters (player or NPC)?
+fn is_character(state: &GameState, name: &str) -> bool {
+    state.characters.iter().any(|c| names_match(&c.name, name))
+}
+
+/// Trim, drop blanks, and cap the list length.
+fn clean(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(MAX_ITEMS_PER_FIELD)
+        .collect()
+}
+
+const ARTICLES: [&str; 4] = ["a", "an", "the", "some"];
+
+/// Lowercase and strip surrounding punctuation.
+fn clean_word(word: &str) -> String {
+    word.to_lowercase()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_string()
+}
+
+/// A deliberately tiny English singularizer - just enough that "torches"
+/// and "torch", or "arrows" and "arrow", compare equal. Not linguistics;
+/// a wrong guess only costs a missed match.
+fn stem(word: &str) -> String {
+    let w = clean_word(word);
+    if w.len() > 4 && w.ends_with("ies") {
+        format!("{}y", &w[..w.len() - 3])
+    } else if w.len() > 4
+        && (w.ends_with("ches")
+            || w.ends_with("shes")
+            || w.ends_with("xes")
+            || w.ends_with("sses"))
+    {
+        w[..w.len() - 2].to_string()
+    } else if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
+        w[..w.len() - 1].to_string()
+    } else {
+        w
+    }
+}
+
+fn tokens(name: &str) -> Vec<String> {
+    name.split_whitespace()
+        .map(stem)
+        .filter(|t| !t.is_empty() && !ARTICLES.contains(&t.as_str()))
+        .collect()
+}
+
+/// Do two item names refer to the same thing? True when one name's words
+/// are all contained in the other's, ignoring case, articles and simple
+/// plurals - so "torch" matches "wall torches", but "iron key" doesn't
+/// match "iron door".
+fn names_match(a: &str, b: &str) -> bool {
+    let ta = tokens(a);
+    let tb = tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    ta.iter().all(|t| tb.contains(t)) || tb.iter().all(|t| ta.contains(t))
+}
+
+/// Does the name's last word look plural ("wall torches", "boots")? Used to
+/// decide whether taking one thing empties the scene of it. A false
+/// positive just leaves an object in the scene.
+fn looks_plural(name: &str) -> bool {
+    match name.split_whitespace().last() {
+        Some(last) => clean_word(last) != stem(last),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::Character;
+
+    fn state_with_player() -> GameState {
+        let mut state = GameState::new("A torchlit cave entrance");
+        state
+            .characters
+            .push(Character::player("Kael", "A cautious ranger"));
+        state
+    }
+
+    fn delta(gained: &[&str], lost: &[&str], added: &[&str], removed: &[&str]) -> StateDelta {
+        let owned = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect();
+        StateDelta {
+            gained: owned(gained),
+            lost: owned(lost),
+            scene_added: owned(added),
+            scene_removed: owned(removed),
+        }
+    }
+
+    #[test]
+    fn parse_lenient_finds_json_inside_prose_and_defaults_missing_keys() {
+        let raw = "Sure! Here you go:\n```json\n{\"gained\": [\"torch\"], \"lost\": null}\n```";
+        let parsed = StateDelta::parse_lenient(raw).unwrap();
+        assert_eq!(parsed.gained, vec!["torch"]);
+        assert!(parsed.lost.is_empty());
+        assert!(parsed.scene_added.is_empty());
+    }
+
+    #[test]
+    fn parse_lenient_rejects_text_without_a_json_object() {
+        assert!(StateDelta::parse_lenient("nothing changed").is_none());
+        assert!(StateDelta::parse_lenient("} backwards {").is_none());
+        assert!(StateDelta::parse_lenient("{\"gained\": [1, 2]}").is_none());
+    }
+
+    #[test]
+    fn gaining_requires_the_item_to_be_in_the_scene() {
+        let mut state = state_with_player();
+        let applied = delta(&["legendary sword"], &[], &[], &[]).apply_to(&mut state);
+
+        assert!(applied.gained.is_empty());
+        assert_eq!(applied.rejected, vec!["legendary sword"]);
+        assert!(state.player_character().unwrap().inventory.is_empty());
+    }
+
+    #[test]
+    fn an_object_introduced_and_taken_in_the_same_turn_is_gained() {
+        let mut state = state_with_player();
+        let applied = delta(&["rusty key"], &[], &["rusty key"], &[]).apply_to(&mut state);
+
+        assert_eq!(applied.gained, vec!["rusty key"]);
+        assert_eq!(state.player_character().unwrap().inventory, vec!["rusty key"]);
+        // A singular object is gone from the scene once taken.
+        assert!(state.scene_objects.is_empty());
+    }
+
+    #[test]
+    fn taking_one_of_several_leaves_the_rest_in_the_scene() {
+        let mut state = state_with_player();
+        state.scene_objects.push("wall torches".to_string());
+
+        let applied = delta(&["wall torch"], &[], &[], &[]).apply_to(&mut state);
+
+        assert_eq!(applied.gained, vec!["wall torch"]);
+        assert_eq!(state.scene_objects, vec!["wall torches"]);
+    }
+
+    #[test]
+    fn characters_are_never_treated_as_objects() {
+        let mut state = state_with_player();
+        state
+            .characters
+            .push(Character::new("Old Man Rue", "A hermit who lives nearby"));
+
+        let applied = delta(&["Old Man Rue"], &[], &["Old Man Rue"], &[]).apply_to(&mut state);
+
+        assert!(applied.gained.is_empty());
+        assert!(applied.scene_added.is_empty());
+        assert_eq!(applied.rejected.len(), 2);
+        assert!(state.scene_objects.is_empty());
+        assert!(state.player_character().unwrap().inventory.is_empty());
+    }
+
+    #[test]
+    fn listing_a_taken_object_as_removed_does_not_wipe_out_the_rest() {
+        let mut state = state_with_player();
+        state.scene_objects.push("wall torches".to_string());
+
+        // Models tend to report a taken object under scene_removed too.
+        let applied = delta(&["torch"], &[], &[], &["torch"]).apply_to(&mut state);
+
+        assert_eq!(applied.gained, vec!["torch"]);
+        assert!(applied.scene_removed.is_empty());
+        assert_eq!(state.scene_objects, vec!["wall torches"]);
+    }
+
+    #[test]
+    fn re_adding_a_known_object_does_not_duplicate_it() {
+        let mut state = state_with_player();
+        state.scene_objects.push("wall torches".to_string());
+
+        delta(&[], &[], &["wall torch"], &[]).apply_to(&mut state);
+
+        assert_eq!(state.scene_objects.len(), 1);
+    }
+
+    #[test]
+    fn losing_requires_actually_carrying_the_item() {
+        let mut state = state_with_player();
+        state
+            .player_character_mut()
+            .unwrap()
+            .inventory
+            .push("three arrows".to_string());
+
+        let applied = delta(&[], &["arrow", "magic ring"], &[], &[]).apply_to(&mut state);
+
+        assert_eq!(applied.lost, vec!["three arrows"]);
+        assert_eq!(applied.rejected, vec!["magic ring"]);
+        assert!(state.player_character().unwrap().inventory.is_empty());
+    }
+
+    #[test]
+    fn scene_removed_takes_matching_objects_out() {
+        let mut state = state_with_player();
+        state.scene_objects.push("wall torches".to_string());
+        state.scene_objects.push("stone archway".to_string());
+
+        let applied = delta(&[], &[], &[], &["torch", "dragon"]).apply_to(&mut state);
+
+        assert_eq!(applied.scene_removed, vec!["torch"]);
+        assert_eq!(state.scene_objects, vec!["stone archway"]);
+    }
+
+    #[test]
+    fn gains_are_rejected_when_there_is_no_player_character() {
+        let mut state = GameState::new("An empty hall");
+        state.scene_objects.push("lantern".to_string());
+
+        let applied = delta(&["lantern"], &[], &[], &[]).apply_to(&mut state);
+
+        assert!(applied.gained.is_empty());
+        assert_eq!(applied.rejected, vec!["lantern"]);
+        assert_eq!(state.scene_objects, vec!["lantern"]);
+    }
+
+    #[test]
+    fn names_match_ignores_case_articles_and_simple_plurals() {
+        assert!(names_match("torch", "Wall Torches"));
+        assert!(names_match("the rusty key", "rusty key"));
+        assert!(names_match("arrow", "three arrows"));
+        assert!(names_match("boxes", "box"));
+        assert!(!names_match("iron key", "iron door"));
+        assert!(!names_match("", "torch"));
+    }
+
+    #[test]
+    fn plural_detection_looks_at_the_last_word() {
+        assert!(looks_plural("wall torches"));
+        assert!(looks_plural("boots"));
+        assert!(!looks_plural("rusty key"));
+        assert!(!looks_plural("brass"));
+    }
+
+    #[test]
+    fn scene_objects_are_capped_oldest_first() {
+        let mut state = state_with_player();
+        state.scene_objects = (0..MAX_SCENE_OBJECTS)
+            .map(|i| format!("object{i}"))
+            .collect();
+
+        delta(&[], &[], &["brand new lantern"], &[]).apply_to(&mut state);
+
+        assert_eq!(state.scene_objects.len(), MAX_SCENE_OBJECTS);
+        assert!(!state.scene_objects.contains(&"object0".to_string()));
+        assert_eq!(state.scene_objects.last().unwrap(), "brand new lantern");
+    }
+}
