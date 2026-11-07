@@ -30,3 +30,7 @@ encoding_rs = "0.8"
 [[example]]
 name = "play"
 path = "examples/play.rs"
+
+[features]
+# GPU offload; build with `--features cuda` (needs the CUDA toolkit / nvcc).
+cuda = ["llama-cpp-2/cuda"]

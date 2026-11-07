@@ -8,6 +8,7 @@ Rust + LLM ... storyteller/GM.
 
 - Rust
 - Llama-cpp-2
+- NVIDIA CUDA Toolkit
 
 ## Model(s)
 

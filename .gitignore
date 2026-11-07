@@ -7,5 +7,5 @@ target
 **/mutants.out*/
 *.gguf
 *.lock
-examples/wip.rs
 save.json
+wip.*
