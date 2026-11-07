@@ -12,7 +12,6 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
-
 use crate::changes::StateDelta;
 use crate::checks::{ActionCheck, CheckOutcome};
 use crate::domain::GameState;
@@ -177,7 +176,10 @@ impl LlamaCppGenerator {
             source: anyhow::anyhow!(e),
         })?;
 
-        let model_params = LlamaModelParams::default();
+        // Offload every layer to the GPU when built with a GPU backend
+        // (`--features cuda`); no effect on a CPU-only build. An 8B Q4_K_M
+        // model (~5 GB) fits in 8 GB of VRAM at a 4096 context.
+        let model_params = LlamaModelParams::default().with_n_gpu_layers(999);
         let model = LlamaModel::load_from_file(&backend, &model_path, &model_params).map_err(
             |e| StoryError::ModelLoad {
                 path: model_path.clone(),

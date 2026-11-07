@@ -77,6 +77,18 @@ fn main() {
 fn run() -> Result<()> {
     let args = parse_args();
 
+    // llama.cpp/ggml write a lot of diagnostics straight to stderr (model
+    // metadata, per-layer placement, CUDA graph chatter) that would drown
+    // out the story. Silence them unless `STORYTELLER_LLAMA_LOG` is set,
+    // which is handy for checking GPU offload. Must come before the model
+    // load; it lives here rather than in the library so other frontends
+    // and examples keep the logs.
+    if std::env::var_os("STORYTELLER_LLAMA_LOG").is_none() {
+        llama_cpp_2::send_logs_to_tracing(
+            llama_cpp_2::LogOptions::default().with_logs_enabled(false),
+        );
+    }
+
     println!("Loading model from {}...", args.model_path);
     let generator = LlamaCppGenerator::load(&args.model_path, DEFAULT_CTX_SIZE)?;
 
