@@ -252,7 +252,17 @@ pub fn build_chat_messages_windowed(
         content: system,
     }];
 
-    for event in state.recent_history(history_events) {
+    // The session records the player's input in the history before it asks
+    // for the narration, and the same input is appended below as the final
+    // turn (with any rulings). Sending both would show the narrator every
+    // action twice in a row, so leave out the history copy of it.
+    let mut history = state.recent_history(history_events);
+    if let Some(StoryEvent::PlayerInput { text }) = history.last() {
+        if text == player_input {
+            history = &history[..history.len() - 1];
+        }
+    }
+    for event in history {
         let (role, text) = match event {
             StoryEvent::PlayerInput { text } => (ChatRole::User, text),
             StoryEvent::Narration { text } => (ChatRole::Assistant, text),
@@ -628,6 +638,44 @@ mod tests {
         let last = messages.last().unwrap();
         assert_eq!(last.role, ChatRole::User);
         assert_eq!(last.content, "I light a torch and step inside.");
+    }
+
+    #[test]
+    fn the_players_latest_input_is_sent_once_not_twice() {
+        // What the session does each turn: record the input in the history,
+        // then build the prompt with that same input as the final turn.
+        let mut state = GameState::new("A cave");
+        state.push_event(StoryEvent::PlayerInput { text: "I look around.".to_string() });
+        state.push_event(StoryEvent::Narration { text: "You see a torch.".to_string() });
+        state.push_event(StoryEvent::PlayerInput { text: "I take the torch.".to_string() });
+
+        let messages = build_chat_messages(&state, "I take the torch.", None);
+
+        // system, the earlier exchange, then the latest input - once.
+        let roles: Vec<ChatRole> = messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![ChatRole::System, ChatRole::User, ChatRole::Assistant, ChatRole::User]
+        );
+        assert_eq!(messages[1].content, "I look around.");
+        assert_eq!(messages[3].content, "I take the torch.");
+    }
+
+    #[test]
+    fn a_repeated_input_only_loses_the_current_copy() {
+        // The player typing the same thing twice is two real turns.
+        let mut state = GameState::new("A cave");
+        state.push_event(StoryEvent::PlayerInput { text: "I wait.".to_string() });
+        state.push_event(StoryEvent::Narration { text: "Nothing happens.".to_string() });
+        state.push_event(StoryEvent::PlayerInput { text: "I wait.".to_string() });
+
+        let messages = build_chat_messages(&state, "I wait.", None);
+
+        let waits = messages.iter().filter(|m| m.content == "I wait.").count();
+        assert_eq!(waits, 2);
+        // An input that is not the last history event is never dropped.
+        let other = build_chat_messages(&state, "I leave.", None);
+        assert_eq!(other.iter().filter(|m| m.content == "I wait.").count(), 2);
     }
 
     #[test]
