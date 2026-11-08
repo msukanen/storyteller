@@ -155,6 +155,7 @@ impl<G: StoryGenerator> StorySession<G> {
             check.as_ref(),
             journey.as_ref(),
         )?;
+        let blocked = matches!(journey, Some(Journey::Blocked(_)));
         let travel = match journey {
             Some(Journey::Blocked(ruling)) => Some(ruling),
             _ => None,
@@ -179,13 +180,33 @@ impl<G: StoryGenerator> StorySession<G> {
         // place, nothing stopped them (no failed check), and the narration
         // does mention that place, count the move. Done before applying the
         // delta so objects introduced on arrival land in the new place.
+        //
+        // Two related corrections, in the same spirit:
+        // - The narrator was told the destination is out of reach and that
+        //   the player stays put. Whatever move the extraction pass reads
+        //   into the prose (a tunnel "stretching ahead") is dropped.
+        // - If the extraction pass names a place the map has never heard of
+        //   ("Ember Hills", the region, instead of the "Cave Entrance" the
+        //   player asked for), the referee's known, adjacent destination
+        //   wins when the narration mentions it.
+        if blocked {
+            delta.moved_to = None;
+        }
         let mut move_inferred = false;
         if let Some(destination) = intended.as_deref() {
             let attempt_failed = check.as_ref().is_some_and(|c| !c.success);
-            if delta.moved_to.is_none()
+            let unknown_proposal = delta
+                .moved_to
+                .as_deref()
+                .is_some_and(|place| self.state.find_location(place).is_none());
+            if (delta.moved_to.is_none() || unknown_proposal)
                 && !attempt_failed
                 && crate::changes::mentions_name(&narration, destination)
             {
+                if unknown_proposal {
+                    // That description belonged to the wrong place.
+                    delta.place_description = None;
+                }
                 delta.moved_to = Some(destination.to_string());
                 move_inferred = true;
             }
@@ -691,6 +712,64 @@ mod tests {
         assert!(turn.check.is_some_and(|c| !c.success));
         assert!(!turn.move_inferred);
         assert_eq!(session.state().current_location.as_deref(), Some("Cave Entrance"));
+    }
+
+    #[test]
+    fn a_place_the_map_has_never_heard_of_loses_to_the_referees_known_destination() {
+        // The shape of a real failure: the player went to a known, adjacent
+        // place, but extraction named the surrounding region instead.
+        let mut generator = MissedMove::into_tunnel("You duck into the Winding Tunnel.");
+        generator.extraction = Some(StateDelta {
+            moved_to: Some("Ember Hills".to_string()),
+            place_description: Some("Rolling, ember-colored hills.".to_string()),
+            ..Default::default()
+        });
+        let mut session = ember_session(generator);
+
+        let turn = session.act_detailed("I head into the tunnel.").unwrap();
+
+        assert_eq!(session.state().current_location.as_deref(), Some("Winding Tunnel"));
+        assert!(turn.move_inferred);
+        assert!(session.state().find_location("Ember Hills").is_none());
+        // The region's description did not leak onto the tunnel.
+        assert_eq!(
+            session.state().current_location().unwrap().description,
+            "A narrow, dripping tunnel that slopes down into the dark."
+        );
+    }
+
+    #[test]
+    fn a_known_place_named_by_extraction_is_not_overridden() {
+        let mut generator = MissedMove::into_tunnel("You duck into the Winding Tunnel.");
+        generator.extraction = Some(StateDelta {
+            moved_to: Some("Rue's Hut".to_string()),
+            ..Default::default()
+        });
+        let mut session = ember_session(generator);
+
+        let turn = session.act_detailed("I head somewhere.").unwrap();
+
+        assert_eq!(session.state().current_location.as_deref(), Some("Rue's Hut"));
+        assert!(!turn.move_inferred);
+    }
+
+    #[test]
+    fn a_blocked_journey_drops_any_move_extraction_reads_into_the_prose() {
+        // The player asks for the far watchtower from the tunnel (blocked).
+        let mut generator = MissedMove::into_tunnel("You think about the watchtower.");
+        generator.assessment.travel_to = Some("Old Watchtower".to_string());
+        generator.extraction = Some(StateDelta {
+            moved_to: Some("Cave Entrance".to_string()),
+            ..Default::default()
+        });
+        let mut session = ember_session(generator);
+        session.state_mut().move_player("Winding Tunnel", None);
+
+        let turn = session.act_detailed("I go to the old watchtower.").unwrap();
+
+        assert!(turn.travel.is_some());
+        assert!(turn.changes.moved_to.is_none());
+        assert_eq!(session.state().current_location.as_deref(), Some("Winding Tunnel"));
     }
 
     #[test]
