@@ -62,6 +62,25 @@ fn pronoun_suffix(character: &Character) -> String {
     }
 }
 
+/// Names of the non-player characters who are somewhere else right now.
+/// Empty when places are not tracked (everyone is "here" then).
+fn absent_names(state: &GameState) -> Vec<String> {
+    if state.current_location().is_none() {
+        return Vec::new();
+    }
+    let here: Vec<&str> = state
+        .characters_here()
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    state
+        .characters
+        .iter()
+        .filter(|c| !c.is_player && !here.contains(&c.name.as_str()))
+        .map(|c| c.name.clone())
+        .collect()
+}
+
 /// The places adjacent to the player's current location, for the prompts:
 /// `"Tunnel; Old Watchtower (only heard of, not yet seen)"`. `"none known"`
 /// when the current place has no exits yet (or places are not tracked).
@@ -197,10 +216,16 @@ pub fn build_chat_messages_with_rulings(
             ));
         }
     }
-    if state.current_location().is_some() {
-        system.push_str(
-            "\nCharacters not listed above are elsewhere; do not bring them into the scene.\n",
-        );
+    // Name the absent characters outright. A general "anyone not listed is
+    // elsewhere" does not hold up against a history in which they were just
+    // talking: the model needs the names it is tempted to write.
+    let absent = absent_names(state);
+    if !absent.is_empty() {
+        system.push_str(&format!(
+            "\nNot here right now (elsewhere; they must not appear, speak or be heard in this \
+             scene): {}.\n",
+            absent.join(", ")
+        ));
     }
 
     let mut messages = vec![ChatMessage {
@@ -232,6 +257,19 @@ pub fn build_chat_messages_with_rulings(
     if let Some(ruling) = travel {
         content.push_str("\n\n");
         content.push_str(&travel_ruling_text(who, ruling));
+    }
+    // Repeat the absentees on the latest turn, where the model pays the
+    // most attention (the system prompt is far away by the time it writes).
+    let absent = absent_names(state);
+    if !absent.is_empty() {
+        content.push_str(&format!(
+            "\n\n(Reminder, not part of the player's words: {} {} not here. Do not include {} \
+             in the narration; if the player speaks to {}, narrate that nobody answers.)",
+            absent.join(", "),
+            if absent.len() == 1 { "is" } else { "are" },
+            if absent.len() == 1 { "them" } else { "any of them" },
+            if absent.len() == 1 { "them" } else { "one of them" },
+        ));
     }
     messages.push(ChatMessage {
         role: ChatRole::User,
@@ -769,9 +807,53 @@ mod tests {
         let system = &build_chat_messages(&state, "I look around.", None)[0].content;
         let referee = &build_assessment_messages(&state, "I look around.")[1].content;
 
-        assert!(!system.contains("Garrick"));
+        // Not listed as a character in the scene (only named as absent).
+        assert!(!system.contains("- Garrick"));
+        assert!(system.contains("Not here right now"));
         assert!(!referee.contains("Garrick"));
         assert!(referee.contains("Rue"));
+    }
+
+    #[test]
+    fn absent_characters_are_named_in_the_system_prompt_and_on_the_final_turn() {
+        let state = mapped_state(); // Garrick is in the tunnel; we are not
+        let messages = build_chat_messages(&state, "I look around.", None);
+        let system = &messages[0].content;
+        let last = &messages.last().unwrap().content;
+
+        assert!(system.contains("Not here right now"));
+        assert!(system.contains(": Garrick."));
+        assert!(last.starts_with("I look around."));
+        assert!(last.contains("Garrick is not here"));
+
+        // Two absentees read properly too: after moving, Rue is the one left
+        // behind (Mira came along, Garrick is here).
+        let mut moved = mapped_state();
+        moved.characters.push(Character::new("Lena", "Another NPC"));
+        moved.characters.last_mut().unwrap().location = Some("Old Watchtower".to_string());
+        moved.move_player("Tunnel", None);
+        let last = &build_chat_messages(&moved, "I wave.", None)
+            .last()
+            .unwrap()
+            .content
+            .clone();
+        assert!(last.contains("Rue, Lena are not here"));
+        assert!(last.contains("any of them"));
+    }
+
+    #[test]
+    fn nobody_is_absent_without_a_map_or_when_everyone_is_here() {
+        let mut plain = GameState::new("A cave");
+        plain.characters.push(Character::new("Rue", "A hermit"));
+        let messages = build_chat_messages(&plain, "I wave.", None);
+        assert!(!messages[0].content.contains("Not here right now"));
+        assert_eq!(messages.last().unwrap().content, "I wave.");
+
+        let mut mapped = mapped_state();
+        mapped.characters.retain(|c| c.name != "Garrick");
+        let messages = build_chat_messages(&mapped, "I wave.", None);
+        assert!(!messages[0].content.contains("Not here right now"));
+        assert_eq!(messages.last().unwrap().content, "I wave.");
     }
 
     #[test]
@@ -820,8 +902,11 @@ mod tests {
             .clone();
         assert!(text.contains("from here Kael can go to Cave Entrance"));
 
-        // Without a ruling the final turn is exactly what the player typed.
-        let plain = build_chat_messages_with_rulings(&state, "I wave.", None, None);
+        // Without a ruling (and nobody absent) the final turn is exactly
+        // what the player typed.
+        let mut everyone_here = mapped_state();
+        everyone_here.characters.retain(|c| c.name != "Garrick");
+        let plain = build_chat_messages_with_rulings(&everyone_here, "I wave.", None, None);
         assert_eq!(plain.last().unwrap().content, "I wave.");
     }
 
