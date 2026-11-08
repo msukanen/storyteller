@@ -150,12 +150,17 @@ impl Default for SamplingParams {
     }
 }
 
-/// Token budget for the item-change extraction pass. Its output is a small
-/// JSON object, so this is far below the narration budget.
-const EXTRACTION_MAX_TOKENS: usize = 160;
+/// Token budget for the state-extraction pass. Its output is one JSON
+/// object, far smaller than a narration, but it has grown a dozen keys and
+/// some models pretty-print it (newlines and indentation cost tokens): at
+/// 160 a Q5_K_M model was cut off mid-key and the turn's changes were lost.
+/// Generation stops at end-of-turn anyway, so a compact answer never pays
+/// for the headroom.
+const EXTRACTION_MAX_TOKENS: usize = 400;
 
-/// Token budget for the pre-narration referee pass - one tiny JSON object.
-const ASSESSMENT_MAX_TOKENS: usize = 80;
+/// Token budget for the pre-narration referee pass - one small JSON object
+/// (likewise with headroom for pretty-printing).
+const ASSESSMENT_MAX_TOKENS: usize = 128;
 
 /// Local-model backend built on `llama-cpp-2` (checked against 0.1.156's
 /// actual API - see the crate's docs.rs page if you land on a different
