@@ -11,7 +11,7 @@
 
 use crate::checks::CheckOutcome;
 use crate::domain::{Character, GameState, StoryEvent};
-use crate::world::TravelRuling;
+use crate::world::{Departure, Journey, TravelRuling};
 
 /// How many recent events to include as context. Local models have finite
 /// context windows, so this is a naive sliding window - swap in
@@ -122,14 +122,15 @@ pub fn build_chat_messages(
     build_chat_messages_with_rulings(state, player_input, check, None)
 }
 
-/// Like `build_chat_messages`, with a second possible ruling: the player
-/// tried to go somewhere out of reach (`travel`), which the narrator must
-/// not let them reach in this beat.
+/// Like `build_chat_messages`, with a second possible ruling about where
+/// the player is headed (`journey`): either somewhere out of reach, which
+/// the narrator must not let them arrive at, or somewhere reachable that
+/// some characters are not coming to.
 pub fn build_chat_messages_with_rulings(
     state: &GameState,
     player_input: &str,
     check: Option<&CheckOutcome>,
-    travel: Option<&TravelRuling>,
+    journey: Option<&Journey>,
 ) -> Vec<ChatMessage> {
     let mut system = String::new();
     system.push_str(SYSTEM_PROMPT);
@@ -254,9 +255,16 @@ pub fn build_chat_messages_with_rulings(
         content.push_str("\n\n");
         content.push_str(&ruling_text(who, outcome));
     }
-    if let Some(ruling) = travel {
-        content.push_str("\n\n");
-        content.push_str(&travel_ruling_text(who, ruling));
+    match journey {
+        Some(Journey::Blocked(ruling)) => {
+            content.push_str("\n\n");
+            content.push_str(&travel_ruling_text(who, ruling));
+        }
+        Some(Journey::Leaving(departure)) => {
+            content.push_str("\n\n");
+            content.push_str(&departure_text(who, departure));
+        }
+        None => {}
     }
     // Repeat the absentees on the latest turn, where the model pays the
     // most attention (the system prompt is far away by the time it writes).
@@ -277,6 +285,26 @@ pub fn build_chat_messages_with_rulings(
     });
 
     messages
+}
+
+/// Tells the narrator who is *not* coming along when the player sets off.
+/// The move itself is applied after the narration, so until now the
+/// narrator saw everyone still standing with the player and happily wrote
+/// the people left behind into the next place.
+fn departure_text(who: &str, departure: &Departure) -> String {
+    let staying = departure.staying.join(", ");
+    let (pronoun, verb) = if departure.staying.len() == 1 {
+        ("They", "stays")
+    } else {
+        ("They", "stay")
+    };
+    format!(
+        "(Game note, not part of the player's words: {who} is leaving {from} for {dest}. \
+         {staying} {verb} at {from}. {pronoun} may call after {who} as {who} goes, but must not \
+         appear in {dest}, follow, or speak from there.)",
+        from = departure.from,
+        dest = departure.destination,
+    )
 }
 
 /// The game's verdict on an attempt to reach somewhere out of reach,
@@ -881,7 +909,7 @@ mod tests {
             via: Some("Cave Entrance".to_string()),
         };
 
-        let messages = build_chat_messages_with_rulings(&state, "I climb the tower.", None, Some(&far));
+        let messages = build_chat_messages_with_rulings(&state, "I climb the tower.", None, Some(&Journey::Blocked(far.clone())));
         let last = &messages.last().unwrap().content;
 
         assert!(last.starts_with("I climb the tower."));
@@ -895,7 +923,7 @@ mod tests {
 
         // No route known: fall back to where the player can go from here.
         let lost = TravelRuling { via: None, ..far.clone() };
-        let text = &build_chat_messages_with_rulings(&state, "I go.", None, Some(&lost))
+        let text = &build_chat_messages_with_rulings(&state, "I go.", None, Some(&Journey::Blocked(lost.clone())))
             .last()
             .unwrap()
             .content
@@ -908,6 +936,29 @@ mod tests {
         everyone_here.characters.retain(|c| c.name != "Garrick");
         let plain = build_chat_messages_with_rulings(&everyone_here, "I wave.", None, None);
         assert_eq!(plain.last().unwrap().content, "I wave.");
+    }
+
+    #[test]
+    fn a_departure_tells_the_narrator_who_stays_behind() {
+        let state = mapped_state();
+        let journey = state.plan_journey("Tunnel").unwrap();
+        assert!(matches!(journey, Journey::Leaving(_)));
+
+        let messages = build_chat_messages_with_rulings(&state, "I go.", None, Some(&journey));
+        let last = &messages.last().unwrap().content;
+
+        // Rue stays; Mira is in the party; Garrick is already elsewhere.
+        assert!(last.contains("Kael is leaving Cave Entrance for Tunnel"));
+        assert!(last.contains("Rue stays at Cave Entrance"));
+        assert!(last.contains("must not appear in Tunnel"));
+        assert!(!last.contains("Mira stays"));
+
+        let two = Departure {
+            from: "Hall".to_string(),
+            destination: "Yard".to_string(),
+            staying: vec!["Rue".to_string(), "Lena".to_string()],
+        };
+        assert!(departure_text("Kael", &two).contains("Rue, Lena stay at Hall"));
     }
 
     #[test]

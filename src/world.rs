@@ -54,6 +54,27 @@ pub struct TravelRuling {
     pub via: Option<String>,
 }
 
+/// The player is setting off for a reachable place, and some characters are
+/// not coming. The move is only applied *after* the narration, so without
+/// being told, the narrator still has everyone standing with the player and
+/// writes the left-behind characters into the new place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Departure {
+    pub from: String,
+    pub destination: String,
+    /// Characters who stay at `from` (placed there, and not in the party).
+    pub staying: Vec<String>,
+}
+
+/// What the narrator is told about where the player is trying to go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Journey {
+    /// Out of reach: the player must not arrive.
+    Blocked(TravelRuling),
+    /// Reachable, and these characters stay behind.
+    Leaving(Departure),
+}
+
 fn same(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
@@ -140,6 +161,38 @@ impl GameState {
             reachable: from.exits.clone(),
             via,
         })
+    }
+
+    /// Everything the narrator needs to know about the player's intended
+    /// destination: out of reach (`Blocked`), or reachable with some
+    /// characters staying behind (`Leaving`). `None` when there is nothing
+    /// to say - no map, an unknown place (maybe a new one next door), the
+    /// current place, or a reachable one nobody is left behind from.
+    pub fn plan_journey(&self, destination: &str) -> Option<Journey> {
+        if let Some(blocked) = self.resolve_travel(destination) {
+            return Some(Journey::Blocked(blocked));
+        }
+        let cur = self.current_location_index()?;
+        let dest = self.find_location(destination.trim())?;
+        if dest == cur {
+            return None;
+        }
+        // Only characters actually placed here and not travelling with the
+        // player stay behind; unplaced ones count as present everywhere.
+        let staying: Vec<String> = self
+            .characters_here()
+            .into_iter()
+            .filter(|c| c.location.is_some() && !c.follows_player)
+            .map(|c| c.name.clone())
+            .collect();
+        if staying.is_empty() {
+            return None;
+        }
+        Some(Journey::Leaving(Departure {
+            from: self.locations[cur].name.clone(),
+            destination: self.locations[dest].name.clone(),
+            staying,
+        }))
     }
 
     /// Breadth-first search over the exits: the name of the first place to
@@ -458,6 +511,32 @@ mod tests {
         assert!(state.resolve_travel("  ").is_none());
 
         assert!(GameState::new("No map").resolve_travel("Cavern").is_none());
+    }
+
+    #[test]
+    fn leaving_names_who_stays_behind_and_skips_the_party() {
+        let mut state = world();
+        state.characters.push(npc("Rue", Some("Cave Entrance")));
+        state.characters.push(npc("Mira", Some("Cave Entrance")));
+        state.characters.push(npc("Drifter", None)); // unplaced: goes along
+        state.characters.push(npc("Garrick", Some("Tunnel"))); // not here
+        state.set_follows("Mira", true);
+
+        let Some(Journey::Leaving(departure)) = state.plan_journey("the tunnel") else {
+            panic!("expected a departure");
+        };
+        assert_eq!(departure.from, "Cave Entrance");
+        assert_eq!(departure.destination, "Tunnel");
+        assert_eq!(departure.staying, vec!["Rue"]);
+
+        // Out of reach is a different message entirely.
+        assert!(matches!(state.plan_journey("Cavern"), Some(Journey::Blocked(_))));
+        // Nothing to say: here, unknown, no map, or nobody left behind.
+        assert!(state.plan_journey("Cave Entrance").is_none());
+        assert!(state.plan_journey("Hidden Grotto").is_none());
+        assert!(GameState::new("No map").plan_journey("Tunnel").is_none());
+        state.characters.retain(|c| c.name != "Rue");
+        assert!(state.plan_journey("Tunnel").is_none());
     }
 
     #[test]

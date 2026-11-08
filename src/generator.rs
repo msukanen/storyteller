@@ -17,7 +17,7 @@ use crate::checks::{ActionCheck, CheckOutcome};
 use crate::domain::GameState;
 use crate::error::{Result, StoryError};
 use crate::prompt::ChatMessage;
-use crate::world::TravelRuling;
+use crate::world::Journey;
 
 /// Anything that can turn the current game state + a player's input into
 /// the next beat of narration.
@@ -33,18 +33,19 @@ pub trait StoryGenerator {
         check: Option<&CheckOutcome>,
     ) -> Result<String>;
 
-    /// Like `generate`, but also told about a travel ruling: the player
-    /// tried to go somewhere out of reach, and the narration must not have
-    /// them arrive (see `GameState::resolve_travel`). The default ignores
-    /// the ruling, so generators that don't narrate for real (like
-    /// `MockGenerator`) need not implement it; the session always calls
-    /// this method rather than `generate`.
+    /// Like `generate`, but also told where the player is headed: either
+    /// somewhere out of reach (they must not arrive) or somewhere reachable
+    /// that some characters are not coming to. The narration must respect
+    /// it (see `GameState::plan_journey`). The default ignores the journey,
+    /// so generators that don't narrate for real (like `MockGenerator`) need
+    /// not implement it; the session always calls this method rather than
+    /// `generate`.
     fn generate_with_rulings(
         &mut self,
         state: &GameState,
         player_input: &str,
         check: Option<&CheckOutcome>,
-        _travel: Option<&TravelRuling>,
+        _journey: Option<&Journey>,
     ) -> Result<String> {
         self.generate(state, player_input, check)
     }
@@ -90,9 +91,9 @@ impl<T: StoryGenerator + ?Sized> StoryGenerator for Box<T> {
         state: &GameState,
         player_input: &str,
         check: Option<&CheckOutcome>,
-        travel: Option<&TravelRuling>,
+        journey: Option<&Journey>,
     ) -> Result<String> {
-        (**self).generate_with_rulings(state, player_input, check, travel)
+        (**self).generate_with_rulings(state, player_input, check, journey)
     }
 
     // Must be forwarded explicitly: without these, a boxed generator would
@@ -258,10 +259,10 @@ impl StoryGenerator for LlamaCppGenerator {
         state: &GameState,
         player_input: &str,
         check: Option<&CheckOutcome>,
-        travel: Option<&TravelRuling>,
+        journey: Option<&Journey>,
     ) -> Result<String> {
         let messages =
-            crate::prompt::build_chat_messages_with_rulings(state, player_input, check, travel);
+            crate::prompt::build_chat_messages_with_rulings(state, player_input, check, journey);
         run_completion(
             &mut self.inner,
             &mut self.decoder,

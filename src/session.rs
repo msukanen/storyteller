@@ -12,7 +12,7 @@ use crate::checks::CheckOutcome;
 use crate::domain::{Character, GameState, StoryEvent};
 use crate::error::{Result, StoryError};
 use crate::generator::StoryGenerator;
-use crate::world::TravelRuling;
+use crate::world::{Journey, TravelRuling};
 
 /// Everything one turn produced: the narration, plus what the item-tracking
 /// pass changed in the game state as a result.
@@ -123,14 +123,14 @@ impl<G: StoryGenerator> StorySession<G> {
             .player_character()
             .is_some_and(|player| !player.stats.is_empty());
         let has_map = self.state.current_location.is_some();
-        let (check, travel, check_error) = if has_stats || has_map {
+        let (check, journey, check_error) = if has_stats || has_map {
             match self.generator.assess_action(&self.state, &player_input) {
                 Ok(assessment) => {
-                    let travel = assessment
+                    let journey = assessment
                         .travel_to
                         .as_deref()
-                        .and_then(|place| self.state.resolve_travel(place));
-                    (assessment.resolve(&self.state), travel, None)
+                        .and_then(|place| self.state.plan_journey(place));
+                    (assessment.resolve(&self.state), journey, None)
                 }
                 Err(e) => (None, None, Some(e.to_string())),
             }
@@ -142,8 +142,12 @@ impl<G: StoryGenerator> StorySession<G> {
             &self.state,
             &player_input,
             check.as_ref(),
-            travel.as_ref(),
+            journey.as_ref(),
         )?;
+        let travel = match journey {
+            Some(Journey::Blocked(ruling)) => Some(ruling),
+            _ => None,
+        };
 
         self.state.push_event(StoryEvent::Narration {
             text: narration.clone(),
@@ -438,7 +442,7 @@ mod tests {
     struct TravelGenerator {
         travel_to: &'static str,
         assessed: usize,
-        narrator_was_told: Option<TravelRuling>,
+        narrator_was_told: Option<Journey>,
     }
 
     impl StoryGenerator for TravelGenerator {
@@ -456,9 +460,9 @@ mod tests {
             _state: &GameState,
             _player_input: &str,
             _check: Option<&CheckOutcome>,
-            travel: Option<&TravelRuling>,
+            journey: Option<&Journey>,
         ) -> Result<String> {
-            self.narrator_was_told = travel.cloned();
+            self.narrator_was_told = journey.cloned();
             Ok("You set off.".to_string())
         }
 
@@ -500,7 +504,10 @@ mod tests {
         let ruling = turn.travel.expect("travel ruling");
         assert_eq!(ruling.destination, "Old Watchtower");
         assert_eq!(ruling.from, "Winding Tunnel");
-        assert_eq!(session.generator.narrator_was_told, Some(ruling));
+        assert_eq!(
+            session.generator.narrator_was_told,
+            Some(Journey::Blocked(ruling))
+        );
         assert!(turn.check.is_none());
     }
 
@@ -514,6 +521,33 @@ mod tests {
             assert!(turn.travel.is_none(), "{place}");
             assert!(session.generator.narrator_was_told.is_none(), "{place}");
         }
+    }
+
+    #[test]
+    fn setting_off_tells_the_narrator_who_stays_behind() {
+        use crate::scenario::Scenario;
+
+        let scenario =
+            Scenario::from_toml_str(include_str!("../scenarios/ember_hills.toml")).unwrap();
+        let generator = TravelGenerator {
+            travel_to: "Winding Tunnel",
+            assessed: 0,
+            narrator_was_told: None,
+        };
+        // Start at the entrance, where Old Man Rue is.
+        let mut session = scenario.into_session(generator);
+
+        let turn = session.act_detailed("I head into the tunnel.").unwrap();
+
+        let Some(Journey::Leaving(departure)) = session.generator.narrator_was_told.clone() else {
+            panic!("narrator was not told who stays");
+        };
+        assert_eq!(departure.from, "Cave Entrance");
+        assert_eq!(departure.destination, "Winding Tunnel");
+        assert_eq!(departure.staying, vec!["Old Man Rue"]);
+        // Not a blocked trip, so no travel ruling is reported, and the move
+        // itself still comes from the extraction pass, not from this note.
+        assert!(turn.travel.is_none());
     }
 
     #[test]
