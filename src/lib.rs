@@ -13,6 +13,8 @@ pub use checks::{ActionCheck, CheckOutcome};
 pub use domain::{Character, GameState, Location, StoryEvent};
 pub use world::{Departure, Journey, MoveOutcome, TravelRuling};
 pub use error::{Result, StoryError};
-pub use generator::{LlamaCppGenerator, MockGenerator, SamplingParams, StoryGenerator};
+pub use generator::{
+    LlamaCppGenerator, MockGenerator, SamplingParams, SplitGenerator, StoryGenerator,
+};
 pub use scenario::{CharacterSpec, Scenario};
 pub use session::{StorySession, TurnResult};

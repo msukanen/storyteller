@@ -10,11 +10,11 @@ use std::rc::Rc;
 
 use storyteller_core::{
     ActionCheck, CheckOutcome, GameState, Journey, LlamaCppGenerator, Result, Scenario,
-    StateDelta, StoryGenerator,
+    SplitGenerator, StateDelta, StoryGenerator,
 };
 
 /// Lets many sessions borrow one loaded model.
-struct Shared(Rc<RefCell<LlamaCppGenerator>>);
+struct Shared(Rc<RefCell<Box<dyn StoryGenerator>>>);
 
 impl StoryGenerator for Shared {
     fn generate(
@@ -66,7 +66,18 @@ fn main() -> Result<()> {
 
     llama_cpp_2::send_logs_to_tracing(llama_cpp_2::LogOptions::default().with_logs_enabled(false));
     let model = std::env::var("MODEL").unwrap_or_else(|_| "models/model.gguf".to_string());
-    let generator = Rc::new(RefCell::new(LlamaCppGenerator::load(&model, 4096)?));
+    let narrator = LlamaCppGenerator::load(&model, 4096)?;
+    // HELPER=path loads a second, smaller model for extraction (and, with
+    // HELPER_REFEREE=1, the referee pass too).
+    let generator: Box<dyn StoryGenerator> = match std::env::var("HELPER") {
+        Ok(helper) => Box::new(SplitGenerator {
+            narrator,
+            helper: LlamaCppGenerator::load(&helper, 2048)?,
+            helper_referees: std::env::var_os("HELPER_REFEREE").is_some(),
+        }),
+        Err(_) => Box::new(narrator),
+    };
+    let generator = Rc::new(RefCell::new(generator));
     let scenario = Scenario::from_file("scenarios/ember_hills.toml")?;
     let mut out = std::fs::File::create(&out_path)?;
 

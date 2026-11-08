@@ -69,7 +69,7 @@ pub struct StateDelta {
     /// Individuals the narration newly introduced into the scene who are
     /// not already known characters: a huddled figure, a voice that speaks.
     /// Not ambient things (rats, dripping, echoes).
-    #[serde(default, deserialize_with = "null_as_empty")]
+    #[serde(default, deserialize_with = "new_characters_lenient")]
     pub new_characters: Vec<NewCharacter>,
     /// Characters introduced this way (not authored ones) who left the
     /// scene for good - fled, vanished, died.
@@ -104,6 +104,52 @@ impl NewCharacter {
             NewCharacter::Described { description, .. } => description.as_deref(),
         }
     }
+}
+
+/// Read `new_characters` however the model chose to write it. The prompt
+/// asks for a list, but smaller models also send a lone object
+/// (`{"name": ..., "description": ...}`), a name -> description map
+/// (`{"huddled figure": "a still figure"}`), or a bare string. Any of those
+/// beats failing the whole turn's extraction over one list-shaped field.
+fn new_characters_lenient<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<NewCharacter>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde_json::Value;
+
+    fn one(value: &Value) -> Option<NewCharacter> {
+        match value {
+            Value::String(name) => Some(NewCharacter::Label(name.clone())),
+            Value::Object(map) => {
+                let name = map.get("name")?.as_str()?.to_string();
+                let description = map
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                Some(NewCharacter::Described { name, description })
+            }
+            _ => None,
+        }
+    }
+
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Array(items) => items.iter().filter_map(one).collect(),
+        Value::String(name) => vec![NewCharacter::Label(name)],
+        Value::Object(map) if map.contains_key("name") => {
+            one(&Value::Object(map)).into_iter().collect()
+        }
+        // name -> description
+        Value::Object(map) => map
+            .into_iter()
+            .map(|(name, description)| NewCharacter::Described {
+                name,
+                description: description.as_str().map(str::to_string),
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// A JSON object read as its (key, value) pairs in order, repeats included.
@@ -905,6 +951,29 @@ mod tests {
 
         // Still garbage in, nothing out.
         assert!(StateDelta::parse_lenient("{\"a\": 1, \"a\": ").is_none());
+    }
+
+    #[test]
+    fn new_characters_survive_the_shapes_small_models_actually_send() {
+        let parse = |field: &str| {
+            StateDelta::parse_lenient(&format!(r#"{{"gained": ["key"], "new_characters": {field}}}"#))
+                .expect("the rest of the turn must not be lost")
+        };
+
+        // A lone object instead of a list (seen from a 3B model).
+        let lone = parse(r#"{"name": "huddled figure", "description": "a still figure"}"#);
+        assert_eq!(lone.new_characters, vec![newcomer("huddled figure", "a still figure")]);
+        assert_eq!(lone.gained, vec!["key"]);
+
+        // A name -> description map.
+        let map = parse(r#"{"raspy voice": "speaks from the dark"}"#);
+        assert_eq!(map.new_characters, vec![newcomer("raspy voice", "speaks from the dark")]);
+
+        // A bare string, null, a number, and junk inside a list.
+        assert_eq!(parse(r#""stranger""#).new_characters, vec![NewCharacter::Label("stranger".into())]);
+        assert!(parse("null").new_characters.is_empty());
+        assert!(parse("7").new_characters.is_empty());
+        assert_eq!(parse(r#"["watcher", 3, {"nope": 1}]"#).new_characters.len(), 1);
     }
 
     #[test]

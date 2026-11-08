@@ -7,6 +7,7 @@
 //!   cargo run --release --bin storyteller -- --name Aria
 //!   cargo run --release --bin storyteller -- --scenario scenarios/ember_hills.toml
 //!   cargo run --release --bin storyteller -- --ctx 8192 --history 40
+//!   cargo run --release --bin storyteller -- --helper models/qwen25-3b-q4km.gguf
 //!
 //! `--scenario` and `--name` only apply to a fresh session; `--load` restores
 //! the saved state as-is.
@@ -17,6 +18,11 @@
 //! a prompt would not fit the context, so a large value is safe. At the default
 //! 4096-token context that is about 10 turns of memory; `--ctx 8192` roughly
 //! doubles it.
+//!
+//! `--helper` loads a second, smaller model for the structured passes (what
+//! changed after each turn), leaving the big one for narration; `--helper-ctx`
+//! sets its context (default 2048) and `--helper-referee` also gives it the
+//! pre-narration referee pass.
 //!
 //! In-session commands (typed instead of a player action):
 //!   /save [path]        save the session (default: save.json)
@@ -32,8 +38,18 @@
 use std::io::{self, Write};
 
 use storyteller_core::{
-    AppliedChanges, Character, LlamaCppGenerator, Result, Scenario, StorySession,
+    AppliedChanges, Character, LlamaCppGenerator, Result, Scenario, SplitGenerator, StoryGenerator,
+    StorySession,
 };
+
+/// The session type the CLI plays: the generator is chosen at runtime (one
+/// model, or a narrator plus a helper model).
+type Session = StorySession<Box<dyn StoryGenerator>>;
+
+/// Context window for the helper model: its prompts are short (the
+/// extraction pass peaks around 1.5k tokens), and a smaller window costs
+/// less VRAM next to the main model.
+const DEFAULT_HELPER_CTX_SIZE: u32 = 2048;
 
 const DEFAULT_MODEL_PATH: &str = "models/model.gguf";
 const DEFAULT_CTX_SIZE: u32 = 4096;
@@ -51,6 +67,9 @@ struct Args {
     name: Option<String>,
     ctx_size: u32,
     history_events: Option<usize>,
+    helper_path: Option<String>,
+    helper_ctx_size: u32,
+    helper_referees: bool,
 }
 
 fn parse_args() -> Args {
@@ -60,6 +79,9 @@ fn parse_args() -> Args {
     let mut name = None;
     let mut ctx_size = DEFAULT_CTX_SIZE;
     let mut history_events = None;
+    let mut helper_path = None;
+    let mut helper_ctx_size = DEFAULT_HELPER_CTX_SIZE;
+    let mut helper_referees = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -70,6 +92,11 @@ fn parse_args() -> Args {
             "--name" => name = args.next(),
             "--ctx" => ctx_size = args.next().and_then(|v| v.parse().ok()).unwrap_or(ctx_size),
             "--history" => history_events = args.next().and_then(|v| v.parse().ok()),
+            "--helper" => helper_path = args.next(),
+            "--helper-ctx" => {
+                helper_ctx_size = args.next().and_then(|v| v.parse().ok()).unwrap_or(helper_ctx_size)
+            }
+            "--helper-referee" => helper_referees = true,
             other => eprintln!("(ignoring unrecognized argument: {other})"),
         }
     }
@@ -81,6 +108,9 @@ fn parse_args() -> Args {
         name,
         ctx_size,
         history_events,
+        helper_path,
+        helper_ctx_size,
+        helper_referees,
     }
 }
 
@@ -107,10 +137,22 @@ fn run() -> Result<()> {
     }
 
     println!("Loading model from {}...", args.model_path);
-    let mut generator = LlamaCppGenerator::load(&args.model_path, args.ctx_size)?;
+    let mut narrator = LlamaCppGenerator::load(&args.model_path, args.ctx_size)?;
     if let Some(events) = args.history_events {
-        generator.history_events = events;
+        narrator.history_events = events;
     }
+    let generator: Box<dyn StoryGenerator> = match &args.helper_path {
+        Some(helper_path) => {
+            println!("Loading helper model from {helper_path}...");
+            let helper = LlamaCppGenerator::load(helper_path, args.helper_ctx_size)?;
+            Box::new(SplitGenerator {
+                narrator,
+                helper,
+                helper_referees: args.helper_referees,
+            })
+        }
+        None => Box::new(narrator),
+    };
 
     let mut session = match &args.load_path {
         Some(load_path) => {
@@ -228,7 +270,7 @@ fn run() -> Result<()> {
 /// that point, they'd need to start a fresh session (or hand-edit a save)
 /// instead.
 fn set_player_field(
-    session: &mut StorySession<LlamaCppGenerator>,
+    session: &mut Session,
     command: &str,
     field_name: &str,
     value: &str,
@@ -328,7 +370,7 @@ fn print_changes(changes: &AppliedChanges) {
     }
 }
 
-fn print_where(session: &StorySession<LlamaCppGenerator>) {
+fn print_where(session: &Session) {
     let state = session.state();
     let Some(here) = state.current_location() else {
         println!("\n(this scenario doesn't track places)\n");
@@ -369,7 +411,7 @@ fn print_where(session: &StorySession<LlamaCppGenerator>) {
     );
 }
 
-fn print_inventory(session: &StorySession<LlamaCppGenerator>) {
+fn print_inventory(session: &Session) {
     let state = session.state();
     let carrying = match state.player_character() {
         Some(player) if !player.inventory.is_empty() => player.inventory.join(", "),

@@ -112,6 +112,56 @@ impl<T: StoryGenerator + ?Sized> StoryGenerator for Box<T> {
     }
 }
 
+/// Two models in one session: a big `narrator` that writes the story, and a
+/// smaller, faster `helper` for the structured passes that answer in small
+/// JSON objects. Extraction (what changed after the turn) always goes to the
+/// helper; the referee (stat checks and where the player is headed) goes to
+/// it only if `helper_referees` is set, since that pass steers the narration.
+pub struct SplitGenerator<N, H> {
+    pub narrator: N,
+    pub helper: H,
+    pub helper_referees: bool,
+}
+
+impl<N: StoryGenerator, H: StoryGenerator> StoryGenerator for SplitGenerator<N, H> {
+    fn generate(
+        &mut self,
+        state: &GameState,
+        player_input: &str,
+        check: Option<&CheckOutcome>,
+    ) -> Result<String> {
+        self.narrator.generate(state, player_input, check)
+    }
+
+    fn generate_with_rulings(
+        &mut self,
+        state: &GameState,
+        player_input: &str,
+        check: Option<&CheckOutcome>,
+        journey: Option<&Journey>,
+    ) -> Result<String> {
+        self.narrator
+            .generate_with_rulings(state, player_input, check, journey)
+    }
+
+    fn assess_action(&mut self, state: &GameState, player_input: &str) -> Result<ActionCheck> {
+        if self.helper_referees {
+            self.helper.assess_action(state, player_input)
+        } else {
+            self.narrator.assess_action(state, player_input)
+        }
+    }
+
+    fn extract_changes(
+        &mut self,
+        state: &GameState,
+        player_input: &str,
+        narration: &str,
+    ) -> Result<StateDelta> {
+        self.helper.extract_changes(state, player_input, narration)
+    }
+}
+
 /// A trivial generator that echoes input back. Useful for unit-testing game
 /// logic (turn handling, state updates) without paying the cost of loading
 /// a real model.
@@ -180,11 +230,23 @@ struct ModelAndContextInner {
     context: LlamaContext<'this>,
 }
 
+/// llama.cpp's backend may only be initialized once per process, but a
+/// session can use several models (see `SplitGenerator`). So it lives here,
+/// for the life of the process, and every generator borrows it.
+static BACKEND: std::sync::OnceLock<LlamaBackend> = std::sync::OnceLock::new();
+
+fn shared_backend() -> std::result::Result<&'static LlamaBackend, llama_cpp_2::LlamaCppError> {
+    if let Some(backend) = BACKEND.get() {
+        return Ok(backend);
+    }
+    match LlamaBackend::init() {
+        Ok(backend) => Ok(BACKEND.get_or_init(|| backend)),
+        // Another thread won the race to initialize it.
+        Err(e) => BACKEND.get().ok_or(e),
+    }
+}
+
 pub struct LlamaCppGenerator {
-    // Kept alive for as long as the model/context exist, per llama-cpp-2's
-    // API contract, even though nothing here calls methods on it directly
-    // after setup.
-    _backend: LlamaBackend,
     inner: ModelAndContextInner,
     /// UTF-8 is decoded across token boundaries since a single token can be
     /// a partial character (common with emoji, CJK text, or accents).
@@ -215,7 +277,7 @@ impl LlamaCppGenerator {
     pub fn load(model_path: impl Into<String>, ctx_size: u32) -> Result<Self> {
         let model_path = model_path.into();
 
-        let backend = LlamaBackend::init().map_err(|e| StoryError::ModelLoad {
+        let backend = shared_backend().map_err(|e| StoryError::ModelLoad {
             path: model_path.clone(),
             source: anyhow::anyhow!(e),
         })?;
@@ -224,7 +286,7 @@ impl LlamaCppGenerator {
         // (`--features cuda`); no effect on a CPU-only build. An 8B Q4_K_M
         // model (~5 GB) fits in 8 GB of VRAM at a 4096 context.
         let model_params = LlamaModelParams::default().with_n_gpu_layers(999);
-        let model = LlamaModel::load_from_file(&backend, &model_path, &model_params).map_err(
+        let model = LlamaModel::load_from_file(backend, &model_path, &model_params).map_err(
             |e| StoryError::ModelLoad {
                 path: model_path.clone(),
                 source: anyhow::anyhow!(e),
@@ -247,7 +309,7 @@ impl LlamaCppGenerator {
 
         let inner = ModelAndContextInnerTryBuilder {
             model,
-            context_builder: |model| model.new_context(&backend, ctx_params),
+            context_builder: |model| model.new_context(backend, ctx_params),
         }
         .try_build()
         .map_err(|e| StoryError::ModelLoad {
@@ -262,7 +324,6 @@ impl LlamaCppGenerator {
         ]);
 
         Ok(Self {
-            _backend: backend,
             inner,
             decoder: encoding_rs::UTF_8.new_decoder(),
             sampler,
