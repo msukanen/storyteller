@@ -6,10 +6,12 @@ pub mod generator;
 pub mod prompt;
 pub mod scenario;
 pub mod session;
+pub mod world;
 
 pub use changes::{AppliedChanges, StateDelta};
 pub use checks::{ActionCheck, CheckOutcome};
-pub use domain::{Character, GameState, StoryEvent};
+pub use domain::{Character, GameState, Location, StoryEvent};
+pub use world::{MoveOutcome, TravelRuling};
 pub use error::{Result, StoryError};
 pub use generator::{LlamaCppGenerator, MockGenerator, SamplingParams, StoryGenerator};
 pub use scenario::{CharacterSpec, Scenario};

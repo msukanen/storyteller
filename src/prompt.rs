@@ -11,6 +11,7 @@
 
 use crate::checks::CheckOutcome;
 use crate::domain::{Character, GameState, StoryEvent};
+use crate::world::TravelRuling;
 
 /// How many recent events to include as context. Local models have finite
 /// context windows, so this is a naive sliding window - swap in
@@ -61,6 +62,30 @@ fn pronoun_suffix(character: &Character) -> String {
     }
 }
 
+/// The places adjacent to the player's current location, for the prompts:
+/// `"Tunnel; Old Watchtower (only heard of, not yet seen)"`. `"none known"`
+/// when the current place has no exits yet (or places are not tracked).
+fn describe_exits(state: &GameState) -> String {
+    let Some(here) = state.current_location() else {
+        return "none known".to_string();
+    };
+    let exits: Vec<String> = here
+        .exits
+        .iter()
+        .map(|name| match state.find_location(name) {
+            Some(i) if state.locations[i].is_hint() && !state.locations[i].visited => {
+                format!("{name} (only heard of, not yet seen)")
+            }
+            _ => name.clone(),
+        })
+        .collect();
+    if exits.is_empty() {
+        "none known".to_string()
+    } else {
+        exits.join("; ")
+    }
+}
+
 /// Build the message list sent to the model: one system message (scene +
 /// characters + GM instructions), the recent history as alternating
 /// user/assistant turns, and the player's latest input as the final user
@@ -75,10 +100,42 @@ pub fn build_chat_messages(
     player_input: &str,
     check: Option<&CheckOutcome>,
 ) -> Vec<ChatMessage> {
+    build_chat_messages_with_rulings(state, player_input, check, None)
+}
+
+/// Like `build_chat_messages`, with a second possible ruling: the player
+/// tried to go somewhere out of reach (`travel`), which the narrator must
+/// not let them reach in this beat.
+pub fn build_chat_messages_with_rulings(
+    state: &GameState,
+    player_input: &str,
+    check: Option<&CheckOutcome>,
+    travel: Option<&TravelRuling>,
+) -> Vec<ChatMessage> {
     let mut system = String::new();
     system.push_str(SYSTEM_PROMPT);
     system.push_str("\n\n");
-    system.push_str(&format!("Scene: {}\n", state.scene));
+    // With a map, describe where the player is *now* (the opening `scene`
+    // text goes stale the moment they walk anywhere) plus what is next to
+    // it. The geography rule is what keeps the narrator from teleporting
+    // the player across the world in a single beat.
+    match state.current_location() {
+        Some(location) => {
+            system.push_str(&format!("Current location: {}.", location.name));
+            if !location.description.trim().is_empty() {
+                system.push_str(&format!(" {}", location.description.trim()));
+            }
+            system.push('\n');
+            system.push_str(&format!("Adjacent places: {}.\n", describe_exits(state)));
+            system.push_str(
+                "Stay consistent with this geography: the player can only walk to an adjacent \
+                 place in a single move, and anything farther away takes more than one move. \
+                 A place only heard of has not been seen yet; if the player goes there, \
+                 describe it fresh.\n",
+            );
+        }
+        None => system.push_str(&format!("Scene: {}\n", state.scene)),
+    }
 
     // Call the player's character out explicitly and separately from the
     // NPC list. Without this, every character reads as just another name
@@ -121,17 +178,29 @@ pub fn build_chat_messages(
         ));
     }
 
-    let npcs: Vec<_> = state.characters.iter().filter(|c| !c.is_player).collect();
+    // Only characters actually with the player: someone left behind in
+    // another place must not turn up in the narration.
+    let npcs = state.characters_here();
     if !npcs.is_empty() {
         system.push_str("\nOther characters in the scene:\n");
         for c in npcs {
             system.push_str(&format!(
-                "- {}{}: {}\n",
+                "- {}{}: {}{}\n",
                 c.name,
                 pronoun_suffix(c),
-                c.description
+                c.description,
+                if c.follows_player {
+                    " (travelling with the player)"
+                } else {
+                    ""
+                }
             ));
         }
+    }
+    if state.current_location().is_some() {
+        system.push_str(
+            "\nCharacters not listed above are elsewhere; do not bring them into the scene.\n",
+        );
     }
 
     let mut messages = vec![ChatMessage {
@@ -153,12 +222,16 @@ pub fn build_chat_messages(
     // The ruling goes on the latest turn only (not into stored history),
     // marked as coming from the game rather than from the player.
     let mut content = player_input.to_string();
+    let who = state
+        .player_character()
+        .map_or("the player", |player| player.name.as_str());
     if let Some(outcome) = check {
-        let who = state
-            .player_character()
-            .map_or("the player", |player| player.name.as_str());
         content.push_str("\n\n");
         content.push_str(&ruling_text(who, outcome));
+    }
+    if let Some(ruling) = travel {
+        content.push_str("\n\n");
+        content.push_str(&travel_ruling_text(who, ruling));
     }
     messages.push(ChatMessage {
         role: ChatRole::User,
@@ -166,6 +239,25 @@ pub fn build_chat_messages(
     });
 
     messages
+}
+
+/// The game's verdict on an attempt to reach somewhere out of reach,
+/// phrased as an instruction to the narrator. Names the places that *are*
+/// within reach so the narrator has something to do instead.
+fn travel_ruling_text(who: &str, ruling: &TravelRuling) -> String {
+    let reachable = if ruling.reachable.is_empty() {
+        "nowhere else yet".to_string()
+    } else {
+        ruling.reachable.join(", ")
+    };
+    format!(
+        "(Game ruling, not part of the player's words: {who} is at {from}, and {dest} is too far \
+         away to reach in one move. Do not narrate {who} arriving at or being in {dest}; {who} \
+         is still at {from} when this beat ends. Narrate {who} setting off, working out the \
+         way, or realizing how far it is. From here {who} can reach: {reachable}.)",
+        from = ruling.from,
+        dest = ruling.destination,
+    )
 }
 
 /// The game's verdict on an attempt, phrased as an instruction to the
@@ -212,6 +304,25 @@ Output: {\"stat\": null, \"difficulty\": null}
 Action: I leap across the gap to the far ledge.
 Output: {\"stat\": \"agility\", \"difficulty\": 13}";
 
+/// Appended to the referee prompt only when the session tracks places. The
+/// examples override the two-key examples above it.
+const ASSESSMENT_TRAVEL_ADDENDUM: &str = "
+
+This story also tracks places, so always reply with THREE keys, adding \"travel_to\": the name \
+of the place the player is trying to go to, or null when the action is not an attempt to go to a \
+different place (looking, talking, fighting, picking things up, or moving about within the \
+current place). Use the exact name from the known places list when the player means one of them; \
+for a place not on the list, give the name the player used. A stat check and a destination can \
+appear together.
+
+Examples with places
+Action: I walk to the old watchtower.
+Output: {\"stat\": null, \"difficulty\": null, \"travel_to\": \"Old Watchtower\"}
+Action: I leap across the gap to the far ledge.
+Output: {\"stat\": \"agility\", \"difficulty\": 13, \"travel_to\": null}
+Action: I look around the room.
+Output: {\"stat\": null, \"difficulty\": null, \"travel_to\": null}";
+
 /// Build the messages for the referee pass that runs *before* narration:
 /// the character's stats, who else is present (so "lift the old hermit"
 /// and "lift the ogre" can be told apart), and the action itself. Pair the
@@ -232,9 +343,8 @@ pub fn build_assessment_messages(state: &GameState, player_input: &str) -> Vec<C
     };
 
     let others: Vec<String> = state
-        .characters
-        .iter()
-        .filter(|c| !c.is_player)
+        .characters_here()
+        .into_iter()
         .map(|c| format!("{} ({})", c.name, c.description))
         .collect();
     let others = if others.is_empty() {
@@ -243,10 +353,29 @@ pub fn build_assessment_messages(state: &GameState, player_input: &str) -> Vec<C
         others.join("; ")
     };
 
+    // With a map, the referee also names where the player is trying to go
+    // (so `GameState::resolve_travel` can tell the narrator when it is out
+    // of reach). It sees the whole list of known places, not just the
+    // adjacent ones: the interesting case is a far place it must recognize.
+    let mut system = ASSESSMENT_SYSTEM_PROMPT.to_string();
+    let mut places = String::new();
+    if let Some(location) = state.current_location() {
+        system.push_str(ASSESSMENT_TRAVEL_ADDENDUM);
+        let known: Vec<&str> = state.locations.iter().map(|l| l.name.as_str()).collect();
+        places = format!(
+            "Current location: {}\n\
+             Known places: {}\n",
+            location.name,
+            known.join(", ")
+        );
+    }
+    let stats = if stats.is_empty() { "none".to_string() } else { stats };
+
     let user = format!(
         "Character: {who}\n\
          Stats: {stats}\n\
-         Others present: {others}\n\n\
+         Others present: {others}\n\
+         {places}\n\
          Action: {player_input}\n\n\
          Output:"
     );
@@ -254,7 +383,7 @@ pub fn build_assessment_messages(state: &GameState, player_input: &str) -> Vec<C
     vec![
         ChatMessage {
             role: ChatRole::System,
-            content: ASSESSMENT_SYSTEM_PROMPT.to_string(),
+            content: system,
         },
         ChatMessage {
             role: ChatRole::User,
@@ -287,6 +416,31 @@ Player action: I take the key from the shelf and put it in my pocket.
 Narration: Dust coats the shelf, but the rusty key comes away easily. You slip it into your pocket.
 Output: {\"scene_added\": [\"rusty key\"], \"gained\": [\"rusty key\"], \"lost\": [], \"scene_removed\": []}";
 
+/// Appended to the extraction prompt only when the session tracks places,
+/// so item-only sessions keep the shorter (faster, less error-prone) prompt.
+const EXTRACTION_PLACES_ADDENDUM: &str = "
+
+The same JSON object also carries these keys about places and companions:
+- \"moved_to\": the place the player's character is standing in at the END of the narration, \
+but ONLY if they travelled to a different place this turn; otherwise null. Use the exact name \
+from the adjacent places list when it is one of them. If they entered somewhere not listed, \
+give it a short name of 2-4 words. Looking at, approaching or talking about a place is not \
+moving there.
+- \"place_description\": one or two sentences describing the place moved to, taken from the \
+narration; null if there was no move.
+- \"places_hinted\": short names of other places the narration newly mentions or shows from a \
+distance but the player has not entered. Not places already listed, and not the current place.
+- \"joined_party\": names of characters who agree to travel with the player.
+- \"left_party\": names of party members who are told to stay behind or who go their own way.
+
+Example
+Player action: I walk down into the tunnel.
+Narration: You duck into a low, dripping tunnel that smells of wet stone. Rue stays at the cave mouth, \
+calling something about the old watchtower to the east.
+Output: {\"scene_added\": [], \"gained\": [], \"lost\": [], \"scene_removed\": [], \
+\"moved_to\": \"Tunnel\", \"place_description\": \"A low, dripping tunnel that smells of wet stone.\", \
+\"places_hinted\": [\"old watchtower\"], \"joined_party\": [], \"left_party\": []}";
+
 /// Build the messages for the item-change extraction pass that runs after
 /// the narrator responds. Deliberately small and history-free: it sees only
 /// the current inventory, the scene objects, the player's action and the
@@ -308,10 +462,36 @@ pub fn build_extraction_messages(
         state.scene_objects.join(", ")
     };
 
+    let mut system = EXTRACTION_SYSTEM_PROMPT.to_string();
+    let mut places = String::new();
+    if let Some(location) = state.current_location() {
+        system.push_str(EXTRACTION_PLACES_ADDENDUM);
+        let here: Vec<String> = state
+            .characters_here()
+            .iter()
+            .map(|c| {
+                if c.follows_player {
+                    format!("{} (in the party)", c.name)
+                } else {
+                    c.name.clone()
+                }
+            })
+            .collect();
+        places = format!(
+            "Current location (before this turn): {}\n\
+             Adjacent places: {}\n\
+             Characters here: {}\n",
+            location.name,
+            describe_exits(state),
+            if here.is_empty() { "none".to_string() } else { here.join(", ") }
+        );
+    }
+
     let user = format!(
         "Player character: {who}\n\
          Carrying: {carrying}\n\
-         Objects in the scene: {objects}\n\n\
+         Objects in the scene: {objects}\n\
+         {places}\n\
          Player action: {player_input}\n\n\
          Narration: {narration}\n\n\
          Output:"
@@ -320,7 +500,7 @@ pub fn build_extraction_messages(
     vec![
         ChatMessage {
             role: ChatRole::System,
-            content: EXTRACTION_SYSTEM_PROMPT.to_string(),
+            content: system,
         },
         ChatMessage {
             role: ChatRole::User,
@@ -532,5 +712,125 @@ mod tests {
         assert!(user.contains("Stats: agility 15, strength 12"));
         assert!(user.contains("Others present: Old Man Rue (A frail hermit)"));
         assert!(user.contains("Action: I pick Rue up."));
+    }
+
+    /// Entrance <-> Tunnel, Entrance -> "Old Watchtower" (a hint). Kael, the
+    /// hermit Rue and the scout Mira (in the party) are at the entrance;
+    /// Garrick is in the tunnel.
+    fn mapped_state() -> GameState {
+        use crate::domain::Location;
+        let mut state = GameState::new("A torchlit cave entrance");
+        let mut entrance = Location::new("Cave Entrance");
+        entrance.description = "A torchlit cave mouth.".to_string();
+        entrance.visited = true;
+        let mut tunnel = Location::new("Tunnel");
+        tunnel.description = "A low, damp tunnel.".to_string();
+        state.locations = vec![entrance, tunnel, Location::new("Old Watchtower")];
+        state.link(0, 1);
+        state.link(0, 2);
+        state.current_location = Some("Cave Entrance".to_string());
+        state.characters.push(Character::player("Kael", "A ranger"));
+        for (name, place) in [
+            ("Rue", "Cave Entrance"),
+            ("Mira", "Cave Entrance"),
+            ("Garrick", "Tunnel"),
+        ] {
+            let mut c = Character::new(name, "An NPC");
+            c.location = Some(place.to_string());
+            state.characters.push(c);
+        }
+        state.set_follows("Mira", true);
+        state
+    }
+
+    #[test]
+    fn a_mapped_session_describes_the_place_its_exits_and_who_is_here() {
+        let state = mapped_state();
+        let system = &build_chat_messages(&state, "I look around.", None)[0].content;
+
+        assert!(system.contains("Current location: Cave Entrance. A torchlit cave mouth."));
+        assert!(system
+            .contains("Adjacent places: Tunnel; Old Watchtower (only heard of, not yet seen)."));
+        // The opening scene text is replaced, not repeated.
+        assert!(!system.contains("Scene:"));
+        assert!(system.contains("- Rue: An NPC\n"));
+        assert!(system.contains("- Mira: An NPC (travelling with the player)"));
+    }
+
+    #[test]
+    fn characters_in_other_places_are_left_out_of_the_prompts() {
+        let state = mapped_state();
+        let system = &build_chat_messages(&state, "I look around.", None)[0].content;
+        let referee = &build_assessment_messages(&state, "I look around.")[1].content;
+
+        assert!(!system.contains("Garrick"));
+        assert!(!referee.contains("Garrick"));
+        assert!(referee.contains("Rue"));
+    }
+
+    #[test]
+    fn moving_changes_what_the_narrator_is_told() {
+        let mut state = mapped_state();
+        state.move_player("Tunnel", None);
+        let system = &build_chat_messages(&state, "I look around.", None)[0].content;
+
+        assert!(system.contains("Current location: Tunnel. A low, damp tunnel."));
+        assert!(system.contains("Adjacent places: Cave Entrance."));
+        assert!(system.contains("- Garrick"));
+        assert!(!system.contains("- Rue"));
+        assert!(system.contains("- Mira"));
+    }
+
+    #[test]
+    fn a_travel_ruling_tells_the_narrator_the_player_cannot_arrive() {
+        let state = mapped_state();
+        let ruling = state.resolve_travel("Old Watchtower"); // adjacent: none
+        assert!(ruling.is_none());
+        let far = TravelRuling {
+            destination: "Old Watchtower".to_string(),
+            from: "Tunnel".to_string(),
+            reachable: vec!["Cave Entrance".to_string()],
+        };
+
+        let messages = build_chat_messages_with_rulings(&state, "I climb the tower.", None, Some(&far));
+        let last = &messages.last().unwrap().content;
+
+        assert!(last.starts_with("I climb the tower."));
+        assert!(last.contains("Game ruling"));
+        assert!(last.contains("Old Watchtower is too far away"));
+        assert!(last.contains("still at Tunnel"));
+        assert!(last.contains("can reach: Cave Entrance"));
+
+        // Without a ruling the final turn is exactly what the player typed.
+        let plain = build_chat_messages_with_rulings(&state, "I wave.", None, None);
+        assert_eq!(plain.last().unwrap().content, "I wave.");
+    }
+
+    #[test]
+    fn the_referee_is_asked_for_a_destination_only_when_places_are_tracked() {
+        let mapped = build_assessment_messages(&mapped_state(), "I walk to the watchtower.");
+        assert!(mapped[0].content.contains("\"travel_to\""));
+        let user = &mapped[1].content;
+        assert!(user.contains("Current location: Cave Entrance"));
+        assert!(user.contains("Known places: Cave Entrance, Tunnel, Old Watchtower"));
+        assert!(user.contains("Stats: none"));
+
+        let plain = build_assessment_messages(&GameState::new("A cave"), "I wave.");
+        assert!(!plain[0].content.contains("travel_to"));
+        assert!(!plain[1].content.contains("Known places"));
+    }
+
+    #[test]
+    fn extraction_asks_about_places_only_when_places_are_tracked() {
+        let mapped = build_extraction_messages(&mapped_state(), "I go.", "You go.");
+        assert!(mapped[0].content.contains("\"moved_to\""));
+        let user = &mapped[1].content;
+        assert!(user.contains("Current location (before this turn): Cave Entrance"));
+        assert!(user.contains("Adjacent places: Tunnel; Old Watchtower (only heard of"));
+        assert!(user.contains("Characters here: Rue, Mira (in the party)"));
+
+        let plain = build_extraction_messages(&GameState::new("A cave"), "I go.", "You go.");
+        assert!(!plain[0].content.contains("moved_to"));
+        assert!(!plain[1].content.contains("Current location"));
     }
 }

@@ -39,6 +39,22 @@ pub struct Character {
     /// this field loading as `false` instead of failing to parse.
     #[serde(default)]
     pub is_player: bool,
+    /// Name of the `Location` this character is at. `None` means unplaced:
+    /// treated as present wherever the player is (the pre-locations
+    /// behavior, and the fallback for sessions that do not track places).
+    #[serde(default)]
+    pub location: Option<String>,
+    /// A companion / party member: goes wherever the player goes, taking
+    /// precedence over `location` and `patrol`, until told otherwise.
+    #[serde(default)]
+    pub follows_player: bool,
+    /// Fixed route of already-defined location names this character visits
+    /// now and then (see `GameState::advance_patrols`). Empty = static.
+    #[serde(default)]
+    pub patrol: Vec<String>,
+    /// Index into `patrol` of the stop the character is currently at.
+    #[serde(default)]
+    pub patrol_pos: usize,
 }
 
 impl Character {
@@ -54,6 +70,10 @@ impl Character {
             stats: std::collections::HashMap::new(),
             attributes: std::collections::HashMap::new(),
             is_player: false,
+            location: None,
+            follows_player: false,
+            patrol: Vec::new(),
+            patrol_pos: 0,
         }
     }
 
@@ -94,6 +114,47 @@ impl StoryEvent {
     }
 }
 
+/// A place in the world. Authored in a scenario, heard about in passing
+/// (a *hint*: a name with no description yet), or invented by the narrator
+/// when the player first walks somewhere new. Once a place has a
+/// description it is canon and never rewritten, so it looks the same when
+/// the player comes back.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Location {
+    pub name: String,
+    /// Empty until the place is fleshed out (authored, or captured from the
+    /// narration on the first visit).
+    #[serde(default)]
+    pub description: String,
+    /// Objects lying around here while the player is elsewhere. The place
+    /// the player is in has its objects in `GameState::scene_objects`.
+    #[serde(default)]
+    pub objects: Vec<String>,
+    /// Names of adjacent locations. Movement is adjacent-only; links are
+    /// kept symmetric by `GameState::link`.
+    #[serde(default)]
+    pub exits: Vec<String>,
+    #[serde(default)]
+    pub visited: bool,
+}
+
+impl Location {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: String::new(),
+            objects: Vec::new(),
+            exits: Vec::new(),
+            visited: false,
+        }
+    }
+
+    /// Known only by name so far (a hint or a bare authored place).
+    pub fn is_hint(&self) -> bool {
+        self.description.trim().is_empty()
+    }
+}
+
 /// The full state of an in-progress session: where things are, who's
 /// involved, and what's happened so far.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +169,14 @@ pub struct GameState {
     /// `#[serde(default)]` so older save files without it still load.
     #[serde(default)]
     pub scene_objects: Vec<String>,
+    /// Known places, when the scenario tracks them (empty otherwise, and
+    /// the session behaves as before). See `world.rs` for the rules.
+    #[serde(default)]
+    pub locations: Vec<Location>,
+    /// Name of the place the player is in; `None` when places are not
+    /// tracked.
+    #[serde(default)]
+    pub current_location: Option<String>,
     /// Free-form world flags (e.g. "door_unlocked" -> "true") for tracking
     /// state that affects narration without a rigid schema.
     pub flags: std::collections::HashMap<String, String>,
@@ -120,6 +189,8 @@ impl GameState {
             scene: scene.into(),
             characters: Vec::new(),
             scene_objects: Vec::new(),
+            locations: Vec::new(),
+            current_location: None,
             flags: std::collections::HashMap::new(),
             history: Vec::new(),
         }

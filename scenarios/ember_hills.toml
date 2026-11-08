@@ -9,6 +9,30 @@ scene = "A torchlit cave entrance deep in the Ember Hills"
 # use. The narrator's new discoveries get added automatically during play.
 objects = ["wall torches"]
 
+# Optional map. `location` names the place the scene is set in (created from
+# `scene` if it isn't listed below). Movement is adjacent-only: the player
+# can walk to a place linked from where they stand, or into a brand-new place
+# the narrator invents next to it. Exits are two-way.
+#
+# A bare `name` (no description) is a hint: somewhere the player has heard of,
+# fleshed out by the narrator on the first visit and then kept as written.
+location = "Cave Entrance"
+
+[[locations]]
+name = "Winding Tunnel"
+description = "A narrow, dripping tunnel that slopes down into the dark."
+objects = ["rusty lantern"]
+exits = ["Cave Entrance"]
+
+[[locations]]
+name = "Rue's Hut"
+description = "A tumbledown hut of stacked stone and driftwood, a short walk from the cave."
+exits = ["Cave Entrance"]
+
+[[locations]]
+name = "Old Watchtower"
+exits = ["Cave Entrance"]
+
 # Free-form world flags that can influence narration.
 [flags]
 time_of_day = "dusk"
@@ -32,6 +56,10 @@ agility = 15
 [[npcs]]
 name = "Old Man Rue"
 description = "A hermit who lives nearby and knows the cave's rumors"
+# Wanders between these places every few turns (never away from the player
+# mid-scene). Leave `patrol` out and the NPC stays put; add `location = "..."`
+# to start somewhere else, or `follows_player = true` for a party member.
+patrol = ["Cave Entrance", "Rue's Hut"]
 
 [npcs.attributes]
 pronouns = "he/him"

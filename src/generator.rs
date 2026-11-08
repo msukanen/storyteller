@@ -17,6 +17,7 @@ use crate::checks::{ActionCheck, CheckOutcome};
 use crate::domain::GameState;
 use crate::error::{Result, StoryError};
 use crate::prompt::ChatMessage;
+use crate::world::TravelRuling;
 
 /// Anything that can turn the current game state + a player's input into
 /// the next beat of narration.
@@ -31,6 +32,22 @@ pub trait StoryGenerator {
         player_input: &str,
         check: Option<&CheckOutcome>,
     ) -> Result<String>;
+
+    /// Like `generate`, but also told about a travel ruling: the player
+    /// tried to go somewhere out of reach, and the narration must not have
+    /// them arrive (see `GameState::resolve_travel`). The default ignores
+    /// the ruling, so generators that don't narrate for real (like
+    /// `MockGenerator`) need not implement it; the session always calls
+    /// this method rather than `generate`.
+    fn generate_with_rulings(
+        &mut self,
+        state: &GameState,
+        player_input: &str,
+        check: Option<&CheckOutcome>,
+        _travel: Option<&TravelRuling>,
+    ) -> Result<String> {
+        self.generate(state, player_input, check)
+    }
 
     /// Referee the player's action *before* it is narrated: which of the
     /// character's stats does it depend on, and how hard is it? The default
@@ -66,6 +83,16 @@ impl<T: StoryGenerator + ?Sized> StoryGenerator for Box<T> {
         check: Option<&CheckOutcome>,
     ) -> Result<String> {
         (**self).generate(state, player_input, check)
+    }
+
+    fn generate_with_rulings(
+        &mut self,
+        state: &GameState,
+        player_input: &str,
+        check: Option<&CheckOutcome>,
+        travel: Option<&TravelRuling>,
+    ) -> Result<String> {
+        (**self).generate_with_rulings(state, player_input, check, travel)
     }
 
     // Must be forwarded explicitly: without these, a boxed generator would
@@ -127,7 +154,7 @@ impl Default for SamplingParams {
 const EXTRACTION_MAX_TOKENS: usize = 160;
 
 /// Token budget for the pre-narration referee pass - one tiny JSON object.
-const ASSESSMENT_MAX_TOKENS: usize = 48;
+const ASSESSMENT_MAX_TOKENS: usize = 80;
 
 /// Local-model backend built on `llama-cpp-2` (checked against 0.1.156's
 /// actual API - see the crate's docs.rs page if you land on a different
@@ -223,7 +250,18 @@ impl StoryGenerator for LlamaCppGenerator {
         player_input: &str,
         check: Option<&CheckOutcome>,
     ) -> Result<String> {
-        let messages = crate::prompt::build_chat_messages(state, player_input, check);
+        self.generate_with_rulings(state, player_input, check, None)
+    }
+
+    fn generate_with_rulings(
+        &mut self,
+        state: &GameState,
+        player_input: &str,
+        check: Option<&CheckOutcome>,
+        travel: Option<&TravelRuling>,
+    ) -> Result<String> {
+        let messages =
+            crate::prompt::build_chat_messages_with_rulings(state, player_input, check, travel);
         run_completion(
             &mut self.inner,
             &mut self.decoder,

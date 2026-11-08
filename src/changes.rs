@@ -13,6 +13,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::domain::GameState;
+use crate::world::MoveOutcome;
 
 /// Models occasionally run away with a list; nothing sensible needs more
 /// than a handful of changes in a single turn.
@@ -39,6 +40,24 @@ pub struct StateDelta {
     /// Objects that are no longer in the scene.
     #[serde(default, deserialize_with = "null_as_empty")]
     pub scene_removed: Vec<String>,
+    /// The place the player walked into this turn, if they moved. Checked
+    /// against the map by `GameState::move_player` (adjacent-only).
+    #[serde(default)]
+    pub moved_to: Option<String>,
+    /// A one-or-two-sentence description of the place moved to, used to
+    /// flesh it out if it was only a name so far.
+    #[serde(default)]
+    pub place_description: Option<String>,
+    /// Places the narration newly mentioned that the player has not been to
+    /// (rumors, signposts); reachable from the place they were heard.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub places_hinted: Vec<String>,
+    /// Characters who agreed to travel with the player this turn.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub joined_party: Vec<String>,
+    /// Party members who were told to stay behind / went their own way.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub left_party: Vec<String>,
 }
 
 fn null_as_empty<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
@@ -65,6 +84,13 @@ impl StateDelta {
     /// Validate this delta against `state` and apply what holds up.
     ///
     /// Rules, in order:
+    /// - `joined_party` / `left_party`: only for characters who are with the
+    ///   player (joining) or in the party (leaving). Done first, so a party
+    ///   formed this turn travels with a move made this turn.
+    /// - `moved_to`: adjacent places only, or a brand-new place linked to
+    ///   where the player was (see `world.rs`). Done before the object rules
+    ///   so objects the narration introduces land in the new place.
+    /// - `places_hinted`: new names, reachable from where the player now is.
     /// - `scene_added`: objects join the scene (unless one already matches).
     /// - `gained`: only applied if the item matches an object in the scene
     ///   *and* the session has a player character. Taking a singular
@@ -79,6 +105,41 @@ impl StateDelta {
     /// applied.
     pub fn apply_to(&self, state: &mut GameState) -> AppliedChanges {
         let mut applied = AppliedChanges::default();
+
+        for name in clean(&self.joined_party) {
+            if state.set_follows(&name, true) {
+                applied.joined.push(name);
+            } else {
+                applied.rejected.push(name);
+            }
+        }
+        for name in clean(&self.left_party) {
+            if state.set_follows(&name, false) {
+                applied.left.push(name);
+            } else {
+                applied.rejected.push(name);
+            }
+        }
+
+        if let Some(target) = self.moved_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if is_character(state, target) {
+                applied.rejected.push(target.to_string());
+            } else {
+                match state.move_player(target, self.place_description.as_deref()) {
+                    MoveOutcome::Moved(name) => applied.moved_to = Some(name),
+                    MoveOutcome::AlreadyThere => {}
+                    MoveOutcome::Rejected => applied.rejected.push(target.to_string()),
+                }
+            }
+        }
+        for name in clean(&self.places_hinted) {
+            if is_character(state, &name) {
+                applied.rejected.push(name);
+            } else if let Some(stored) = state.add_hint(&name) {
+                applied.hinted.push(stored);
+            }
+        }
+
 
         for name in clean(&self.scene_added) {
             // People aren't objects: a character mentioned in the narration
@@ -161,6 +222,13 @@ pub struct AppliedChanges {
     pub lost: Vec<String>,
     pub scene_added: Vec<String>,
     pub scene_removed: Vec<String>,
+    /// The place the player moved to this turn (named as stored).
+    pub moved_to: Option<String>,
+    /// New places the player has heard of.
+    pub hinted: Vec<String>,
+    /// Characters who joined / left the player party.
+    pub joined: Vec<String>,
+    pub left: Vec<String>,
     /// Proposed changes that failed validation (e.g. gaining something that
     /// was never in the scene). Not applied.
     pub rejected: Vec<String>,
@@ -173,6 +241,10 @@ impl AppliedChanges {
             && self.lost.is_empty()
             && self.scene_added.is_empty()
             && self.scene_removed.is_empty()
+            && self.moved_to.is_none()
+            && self.hinted.is_empty()
+            && self.joined.is_empty()
+            && self.left.is_empty()
     }
 }
 
@@ -232,7 +304,7 @@ fn tokens(name: &str) -> Vec<String> {
 /// are all contained in the other's, ignoring case, articles and simple
 /// plurals - so "torch" matches "wall torches", but "iron key" doesn't
 /// match "iron door".
-fn names_match(a: &str, b: &str) -> bool {
+pub(crate) fn names_match(a: &str, b: &str) -> bool {
     let ta = tokens(a);
     let tb = tokens(b);
     if ta.is_empty() || tb.is_empty() {
@@ -271,6 +343,7 @@ mod tests {
             lost: owned(lost),
             scene_added: owned(added),
             scene_removed: owned(removed),
+            ..Default::default()
         }
     }
 
@@ -417,6 +490,105 @@ mod tests {
         assert!(looks_plural("boots"));
         assert!(!looks_plural("rusty key"));
         assert!(!looks_plural("brass"));
+    }
+
+    fn state_with_map() -> GameState {
+        let mut state = state_with_player();
+        let mut entrance = crate::domain::Location::new("Cave Entrance");
+        entrance.description = "A torchlit cave mouth".to_string();
+        let tunnel = crate::domain::Location::new("Tunnel");
+        state.locations = vec![entrance, tunnel];
+        state.link(0, 1);
+        state.current_location = Some("Cave Entrance".to_string());
+        state
+            .characters
+            .push(Character::new("Mira", "A friendly scout"));
+        state
+    }
+
+    #[test]
+    fn a_proposed_move_is_validated_against_the_map() {
+        let mut state = state_with_map();
+        state.scene_objects.push("wall torches".to_string());
+
+        let walk = StateDelta {
+            moved_to: Some("the tunnel".to_string()),
+            place_description: Some("A narrow, dripping tunnel.".to_string()),
+            ..Default::default()
+        };
+        let applied = walk.apply_to(&mut state);
+
+        assert_eq!(applied.moved_to.as_deref(), Some("Tunnel"));
+        assert!(!applied.is_empty());
+        assert_eq!(state.current_location.as_deref(), Some("Tunnel"));
+        assert_eq!(state.current_location().unwrap().description, "A narrow, dripping tunnel.");
+        // The torches stayed behind.
+        assert!(state.scene_objects.is_empty());
+
+        // A character is not a place, and neither is the player's own spot.
+        let bogus = StateDelta {
+            moved_to: Some("Mira".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(bogus.apply_to(&mut state).rejected, vec!["Mira"]);
+        let stay = StateDelta {
+            moved_to: Some("Tunnel".to_string()),
+            ..Default::default()
+        };
+        let applied = stay.apply_to(&mut state);
+        assert!(applied.moved_to.is_none() && applied.rejected.is_empty());
+    }
+
+    #[test]
+    fn objects_introduced_on_arrival_land_in_the_new_place() {
+        let mut state = state_with_map();
+        state.scene_objects.push("wall torches".to_string());
+
+        let walk = StateDelta {
+            moved_to: Some("Tunnel".to_string()),
+            scene_added: vec!["rusty lantern".to_string()],
+            gained: vec!["rusty lantern".to_string()],
+            ..Default::default()
+        };
+        let applied = walk.apply_to(&mut state);
+
+        assert_eq!(applied.gained, vec!["rusty lantern"]);
+        assert_eq!(state.locations[0].objects, vec!["wall torches"]);
+    }
+
+    #[test]
+    fn hints_and_party_changes_are_applied_and_checked() {
+        let mut state = state_with_map();
+
+        let delta = StateDelta {
+            places_hinted: vec!["Old Watchtower".to_string(), "Mira".to_string(), "Tunnel".to_string()],
+            joined_party: vec!["Mira".to_string(), "Nobody".to_string()],
+            ..Default::default()
+        };
+        let applied = delta.apply_to(&mut state);
+
+        assert_eq!(applied.hinted, vec!["Old Watchtower"]);
+        assert_eq!(applied.joined, vec!["Mira"]);
+        // "Mira" is no place; "Nobody" is no one. "Tunnel" is already known
+        // and quietly ignored.
+        assert_eq!(applied.rejected, vec!["Nobody", "Mira"]);
+
+        let leave = StateDelta {
+            left_party: vec!["Mira".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(leave.apply_to(&mut state).left, vec!["Mira"]);
+    }
+
+    #[test]
+    fn new_fields_parse_leniently_from_model_json() {
+        let raw = r#"Here: {"moved_to": "Tunnel", "places_hinted": null, "joined_party": ["Mira"], "gained": []}"#;
+        let parsed = StateDelta::parse_lenient(raw).unwrap();
+
+        assert_eq!(parsed.moved_to.as_deref(), Some("Tunnel"));
+        assert!(parsed.places_hinted.is_empty());
+        assert_eq!(parsed.joined_party, vec!["Mira"]);
+        assert!(parsed.place_description.is_none());
     }
 
     #[test]

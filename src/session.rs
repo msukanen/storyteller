@@ -12,6 +12,7 @@ use crate::checks::CheckOutcome;
 use crate::domain::{Character, GameState, StoryEvent};
 use crate::error::{Result, StoryError};
 use crate::generator::StoryGenerator;
+use crate::world::TravelRuling;
 
 /// Everything one turn produced: the narration, plus what the item-tracking
 /// pass changed in the game state as a result.
@@ -29,6 +30,9 @@ pub struct TurnResult {
     /// the character has no stats). Already reflected in the narration;
     /// exposed so a frontend can show the mechanics if it wants to.
     pub check: Option<CheckOutcome>,
+    /// Set when the player tried to reach a known place that is out of
+    /// reach from where they stand; the narrator was told they can't arrive.
+    pub travel: Option<TravelRuling>,
     /// Set if the pre-narration referee pass failed outright; the action was
     /// then narrated without a check.
     pub check_error: Option<String>,
@@ -97,10 +101,12 @@ impl<G: StoryGenerator> StorySession<G> {
     /// already recorded, so the error is reported in
     /// `TurnResult::extraction_error` instead.
     ///
-    /// Before narrating, if the player's character has stats, a referee
-    /// pass also rules on whether the attempt succeeds (see `checks.rs`),
-    /// and the narrator is told the result. That ruling comes back in
-    /// `TurnResult::check`.
+    /// Before narrating, if the player's character has stats (or places are
+    /// tracked), a referee pass also rules on whether the attempt succeeds
+    /// (see `checks.rs`), and the narrator is told the result. That ruling
+    /// comes back in `TurnResult::check`. The same pass reports where the
+    /// player is trying to go; a known place that is out of reach becomes a
+    /// travel ruling the narrator must respect (`TurnResult::travel`).
     pub fn act_detailed(&mut self, player_input: impl Into<String>) -> Result<TurnResult> {
         let player_input = player_input.into();
         self.state.push_event(StoryEvent::PlayerInput {
@@ -109,24 +115,35 @@ impl<G: StoryGenerator> StorySession<G> {
 
         // Referee the attempt before narrating it, so the narrator is told
         // the outcome instead of agreeing to whatever the player claims.
-        // Only worth a model call if the character has stats to check
-        // against; a failure here never fails the turn.
+        // Only worth a model call if there is something to rule on: stats
+        // to check against, or a map to hold a destination against. The
+        // same pass reports both. A failure here never fails the turn.
         let has_stats = self
             .state
             .player_character()
             .is_some_and(|player| !player.stats.is_empty());
-        let (check, check_error) = if has_stats {
+        let has_map = self.state.current_location.is_some();
+        let (check, travel, check_error) = if has_stats || has_map {
             match self.generator.assess_action(&self.state, &player_input) {
-                Ok(assessment) => (assessment.resolve(&self.state), None),
-                Err(e) => (None, Some(e.to_string())),
+                Ok(assessment) => {
+                    let travel = assessment
+                        .travel_to
+                        .as_deref()
+                        .and_then(|place| self.state.resolve_travel(place));
+                    (assessment.resolve(&self.state), travel, None)
+                }
+                Err(e) => (None, None, Some(e.to_string())),
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
 
-        let narration = self
-            .generator
-            .generate(&self.state, &player_input, check.as_ref())?;
+        let narration = self.generator.generate_with_rulings(
+            &self.state,
+            &player_input,
+            check.as_ref(),
+            travel.as_ref(),
+        )?;
 
         self.state.push_event(StoryEvent::Narration {
             text: narration.clone(),
@@ -141,11 +158,15 @@ impl<G: StoryGenerator> StorySession<G> {
                 Err(e) => (AppliedChanges::default(), Some(e.to_string())),
             };
 
+        // Off-screen NPCs carry on along their patrol routes.
+        self.state.advance_patrols();
+
         Ok(TurnResult {
             narration,
             changes,
             extraction_error,
             check,
+            travel,
             check_error,
         })
     }
@@ -303,6 +324,7 @@ mod tests {
         ActionCheck {
             stat: Some("strength".to_string()),
             difficulty: Some(difficulty),
+            ..Default::default()
         }
     }
 
@@ -359,6 +381,7 @@ mod tests {
         let check = ActionCheck {
             stat: Some("charisma".to_string()),
             difficulty: Some(12.0),
+            ..Default::default()
         };
         let mut session = refereed_session(check, false, Some(12));
 
@@ -408,6 +431,141 @@ mod tests {
         assert!(turn.changes.gained.is_empty());
         assert_eq!(turn.changes.rejected, vec!["legendary sword"]);
         assert!(session.state().player_character().unwrap().inventory.is_empty());
+    }
+
+    /// Plays the referee (always proposes travel to `travel_to`) and records
+    /// what the narrator was told.
+    struct TravelGenerator {
+        travel_to: &'static str,
+        assessed: usize,
+        narrator_was_told: Option<TravelRuling>,
+    }
+
+    impl StoryGenerator for TravelGenerator {
+        fn generate(
+            &mut self,
+            _state: &GameState,
+            _player_input: &str,
+            _check: Option<&CheckOutcome>,
+        ) -> Result<String> {
+            Ok("You set off.".to_string())
+        }
+
+        fn generate_with_rulings(
+            &mut self,
+            _state: &GameState,
+            _player_input: &str,
+            _check: Option<&CheckOutcome>,
+            travel: Option<&TravelRuling>,
+        ) -> Result<String> {
+            self.narrator_was_told = travel.cloned();
+            Ok("You set off.".to_string())
+        }
+
+        fn assess_action(&mut self, _state: &GameState, _input: &str) -> Result<ActionCheck> {
+            self.assessed += 1;
+            Ok(ActionCheck {
+                travel_to: Some(self.travel_to.to_string()),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Ember Hills with a stat-less player, standing in the tunnel (so the
+    /// watchtower is two steps away).
+    fn tunnel_session(travel_to: &'static str) -> StorySession<TravelGenerator> {
+        use crate::scenario::Scenario;
+
+        let mut scenario =
+            Scenario::from_toml_str(include_str!("../scenarios/ember_hills.toml")).unwrap();
+        scenario.player.stats.clear();
+        let generator = TravelGenerator {
+            travel_to,
+            assessed: 0,
+            narrator_was_told: None,
+        };
+        let mut session = scenario.into_session(generator);
+        session.state_mut().move_player("Winding Tunnel", None);
+        session
+    }
+
+    #[test]
+    fn an_out_of_reach_destination_becomes_a_ruling_the_narrator_is_given() {
+        let mut session = tunnel_session("old watchtower");
+
+        let turn = session.act_detailed("I climb the old watchtower.").unwrap();
+
+        // The referee ran even though the player has no stats: there is a map.
+        assert_eq!(session.generator.assessed, 1);
+        let ruling = turn.travel.expect("travel ruling");
+        assert_eq!(ruling.destination, "Old Watchtower");
+        assert_eq!(ruling.from, "Winding Tunnel");
+        assert_eq!(session.generator.narrator_was_told, Some(ruling));
+        assert!(turn.check.is_none());
+    }
+
+    #[test]
+    fn reachable_and_unknown_destinations_get_no_ruling() {
+        for place in ["Cave Entrance", "Winding Tunnel", "Hidden Grotto"] {
+            let mut session = tunnel_session(place);
+
+            let turn = session.act_detailed("I go.").unwrap();
+
+            assert!(turn.travel.is_none(), "{place}");
+            assert!(session.generator.narrator_was_told.is_none(), "{place}");
+        }
+    }
+
+    #[test]
+    fn without_stats_or_a_map_the_referee_is_not_asked() {
+        let generator = TravelGenerator {
+            travel_to: "Anywhere",
+            assessed: 0,
+            narrator_was_told: None,
+        };
+        let mut session = StorySession::new("A quiet clearing", generator);
+        session.add_character(Character::player("Aada", "A herbalist"));
+
+        let turn = session.act_detailed("I go to Anywhere.").unwrap();
+
+        assert_eq!(session.generator.assessed, 0);
+        assert!(turn.travel.is_none());
+    }
+
+    #[test]
+    fn a_turn_can_move_the_player_and_patrols_advance_off_screen() {
+        use crate::scenario::Scenario;
+
+        let scenario = Scenario::from_toml_str(include_str!("../scenarios/ember_hills.toml")).unwrap();
+        let generator = ScriptedGenerator {
+            delta: StateDelta {
+                moved_to: Some("Winding Tunnel".to_string()),
+                ..Default::default()
+            },
+            fail_extraction: false,
+        };
+        let mut session = scenario.into_session(generator);
+        let rue_at = |s: &StorySession<ScriptedGenerator>| {
+            s.state()
+                .characters
+                .iter()
+                .find(|c| c.name == "Old Man Rue")
+                .and_then(|c| c.location.clone())
+        };
+        assert_eq!(rue_at(&session).as_deref(), Some("Cave Entrance"));
+
+        let turn = session.act_detailed("I head down the tunnel.").unwrap();
+        assert_eq!(turn.changes.moved_to.as_deref(), Some("Winding Tunnel"));
+        assert_eq!(session.state().current_location.as_deref(), Some("Winding Tunnel"));
+
+        // The scripted delta says "Winding Tunnel" every turn (already
+        // there: ignored). Rue is off-screen, so after enough turns the
+        // patrol takes him to his hut - and nothing has to be told about it.
+        for _ in 1..crate::world::PATROL_PERIOD {
+            session.act_detailed("I wait.").unwrap();
+        }
+        assert_eq!(rue_at(&session).as_deref(), Some("Rue's Hut"));
+        assert!(session.state().characters_here().is_empty());
     }
 
     #[test]

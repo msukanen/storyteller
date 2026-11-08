@@ -28,6 +28,11 @@ pub struct ActionCheck {
     pub stat: Option<String>,
     #[serde(default)]
     pub difficulty: Option<f64>,
+    /// The place the player is trying to go to, if the action is travel to
+    /// a different place (only asked for when the session tracks places).
+    /// Held against the map by `GameState::resolve_travel`.
+    #[serde(default)]
+    pub travel_to: Option<String>,
 }
 
 /// A check that was actually performed: the stat, its value, the
@@ -105,6 +110,7 @@ mod tests {
         ActionCheck {
             stat: Some(stat.to_string()),
             difficulty: Some(difficulty),
+            ..Default::default()
         }
     }
 
@@ -118,6 +124,24 @@ mod tests {
         assert_eq!(none, ActionCheck::default());
 
         assert!(ActionCheck::parse_lenient("no json here").is_none());
+    }
+
+    #[test]
+    fn travel_to_is_optional_and_may_sit_next_to_a_check() {
+        let both = ActionCheck::parse_lenient(
+            "{\"stat\": \"agility\", \"difficulty\": 13, \"travel_to\": \"Old Watchtower\"}",
+        )
+        .unwrap();
+        assert_eq!(both.travel_to.as_deref(), Some("Old Watchtower"));
+        assert_eq!(both.stat.as_deref(), Some("agility"));
+
+        let null = ActionCheck::parse_lenient("{\"stat\": null, \"travel_to\": null}").unwrap();
+        assert_eq!(null, ActionCheck::default());
+        // Old-style two-key replies still parse.
+        assert!(ActionCheck::parse_lenient("{\"stat\": null, \"difficulty\": null}")
+            .unwrap()
+            .travel_to
+            .is_none());
     }
 
     #[test]
@@ -151,7 +175,8 @@ mod tests {
         assert!(
             ActionCheck {
                 stat: Some("strength".to_string()),
-                difficulty: None
+                difficulty: None,
+                ..Default::default()
             }
             .resolve(&state)
             .is_none()

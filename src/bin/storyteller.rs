@@ -17,6 +17,7 @@
 //!   /gender <gender>    set your character's gender (same limit)
 //!   /pronouns <p/p>     set pronouns, e.g. she/her (same limit)
 //!   /inv                show what you're carrying and what's in the scene
+//!   /where, /map        show your location, nearby places and who is with you
 //!   /quit, /exit        leave
 //!   /help               show this list
 
@@ -147,6 +148,7 @@ fn run() -> Result<()> {
                 "quit" | "exit" => break,
                 "help" => print_help(),
                 "inv" | "inventory" | "i" => print_inventory(&session),
+                "where" | "map" | "w" => print_where(&session),
                 "save" => {
                     let path = if rest.is_empty() { DEFAULT_SAVE_PATH } else { rest };
                     session.save_to_file(path)?;
@@ -269,15 +271,75 @@ fn wrap_text(text: &str, width: usize) -> String {
 /// visible matters because the item tracking is a model's reading of the
 /// narration - when it misses or invents something, you should see it.
 fn print_changes(changes: &AppliedChanges) {
+    let mut any = false;
     for item in &changes.gained {
         println!("(+ {item})");
+        any = true;
     }
     for item in &changes.lost {
         println!("(- {item})");
+        any = true;
     }
-    if !changes.gained.is_empty() || !changes.lost.is_empty() {
+    if let Some(place) = &changes.moved_to {
+        println!("(-> {place})");
+        any = true;
+    }
+    for place in &changes.hinted {
+        println!("(heard of: {place})");
+        any = true;
+    }
+    for who in &changes.joined {
+        println!("(+ party: {who})");
+        any = true;
+    }
+    for who in &changes.left {
+        println!("(- party: {who})");
+        any = true;
+    }
+    if any {
         println!();
     }
+}
+
+fn print_where(session: &StorySession<LlamaCppGenerator>) {
+    let state = session.state();
+    let Some(here) = state.current_location() else {
+        println!("\n(this scenario doesn't track places)\n");
+        return;
+    };
+    println!("\nYou are at: {}", here.name);
+    if !here.description.trim().is_empty() {
+        println!("{}", here.description.trim());
+    }
+    let exits: Vec<String> = here
+        .exits
+        .iter()
+        .map(|name| match state.find_location(name) {
+            Some(i) if state.locations[i].is_hint() && !state.locations[i].visited => {
+                format!("{name} (heard of)")
+            }
+            _ => name.clone(),
+        })
+        .collect();
+    println!(
+        "Nearby: {}",
+        if exits.is_empty() { "nowhere known".to_string() } else { exits.join(", ") }
+    );
+    let here_chars: Vec<String> = state
+        .characters_here()
+        .iter()
+        .map(|c| {
+            if c.follows_player {
+                format!("{} (party)", c.name)
+            } else {
+                c.name.clone()
+            }
+        })
+        .collect();
+    println!(
+        "With you: {}\n",
+        if here_chars.is_empty() { "no one".to_string() } else { here_chars.join(", ") }
+    );
 }
 
 fn print_inventory(session: &StorySession<LlamaCppGenerator>) {
@@ -303,6 +365,7 @@ fn print_help() {
          /gender <gender>   set your character's gender (same limit)\n  \
          /pronouns <p/p>    set pronouns, e.g. she/her (same limit)\n  \
          /inv               show what you're carrying and what's in the scene\n  \
+         /where, /map       show your location, nearby places and who is with you\n  \
          /quit, /exit       leave\n  \
          /help              show this list\n"
     );
