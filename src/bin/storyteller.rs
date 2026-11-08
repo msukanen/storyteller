@@ -6,9 +6,17 @@
 //!   cargo run --release --bin storyteller -- --load save.json
 //!   cargo run --release --bin storyteller -- --name Aria
 //!   cargo run --release --bin storyteller -- --scenario scenarios/ember_hills.toml
+//!   cargo run --release --bin storyteller -- --ctx 8192 --history 40
 //!
 //! `--scenario` and `--name` only apply to a fresh session; `--load` restores
 //! the saved state as-is.
+//!
+//! `--ctx` sets the model's context window in tokens (default 4096; the memory
+//! it takes on the GPU grows with it). `--history` sets how many recent story
+//! events the narrator is shown (default 40); the oldest are dropped whenever
+//! a prompt would not fit the context, so a large value is safe. At the default
+//! 4096-token context that is about 10 turns of memory; `--ctx 8192` roughly
+//! doubles it.
 //!
 //! In-session commands (typed instead of a player action):
 //!   /save [path]        save the session (default: save.json)
@@ -41,6 +49,8 @@ struct Args {
     load_path: Option<String>,
     scenario_path: Option<String>,
     name: Option<String>,
+    ctx_size: u32,
+    history_events: Option<usize>,
 }
 
 fn parse_args() -> Args {
@@ -48,6 +58,8 @@ fn parse_args() -> Args {
     let mut load_path = None;
     let mut scenario_path = None;
     let mut name = None;
+    let mut ctx_size = DEFAULT_CTX_SIZE;
+    let mut history_events = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -56,6 +68,8 @@ fn parse_args() -> Args {
             "--load" => load_path = args.next(),
             "--scenario" => scenario_path = args.next(),
             "--name" => name = args.next(),
+            "--ctx" => ctx_size = args.next().and_then(|v| v.parse().ok()).unwrap_or(ctx_size),
+            "--history" => history_events = args.next().and_then(|v| v.parse().ok()),
             other => eprintln!("(ignoring unrecognized argument: {other})"),
         }
     }
@@ -65,6 +79,8 @@ fn parse_args() -> Args {
         load_path,
         scenario_path,
         name,
+        ctx_size,
+        history_events,
     }
 }
 
@@ -91,7 +107,10 @@ fn run() -> Result<()> {
     }
 
     println!("Loading model from {}...", args.model_path);
-    let generator = LlamaCppGenerator::load(&args.model_path, DEFAULT_CTX_SIZE)?;
+    let mut generator = LlamaCppGenerator::load(&args.model_path, args.ctx_size)?;
+    if let Some(events) = args.history_events {
+        generator.history_events = events;
+    }
 
     let mut session = match &args.load_path {
         Some(load_path) => {

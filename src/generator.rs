@@ -16,7 +16,7 @@ use crate::changes::StateDelta;
 use crate::checks::{ActionCheck, CheckOutcome};
 use crate::domain::GameState;
 use crate::error::{Result, StoryError};
-use crate::prompt::ChatMessage;
+use crate::prompt::{ChatMessage, HISTORY_WINDOW};
 use crate::world::Journey;
 
 /// Anything that can turn the current game state + a player's input into
@@ -191,7 +191,18 @@ pub struct LlamaCppGenerator {
     decoder: Decoder,
     sampler: LlamaSampler,
     pub sampling: SamplingParams,
+    /// The context window this generator was loaded with, in tokens.
+    ctx_size: u32,
+    /// How many recent story events narration prompts try to include. The
+    /// default (`HISTORY_WINDOW`) is generous on purpose: a bigger context
+    /// holds a longer memory, and whatever is set here the oldest events are
+    /// dropped when a prompt would not fit (see `generate_with_rulings`).
+    pub history_events: usize,
 }
+
+/// Slack left in the context beyond the prompt and the reply budget, for
+/// the chat template's own tokens and tokenizer rounding.
+const PROMPT_MARGIN_TOKENS: usize = 32;
 
 impl LlamaCppGenerator {
     /// Load a GGUF model from disk and set up an inference context.
@@ -220,8 +231,14 @@ impl LlamaCppGenerator {
             },
         )?;
 
-        let ctx_params =
-            LlamaContextParams::default().with_n_ctx(std::num::NonZeroU32::new(ctx_size));
+        // `n_batch` is the most tokens one decode call may take, and
+        // llama.cpp ABORTS THE PROCESS (not an error) when it is exceeded.
+        // The prompt is decoded in one call, so it must be at least as big
+        // as the context; the default of 2048 was within ~100 tokens of
+        // being hit by an ordinary 12-event history (the old default).
+        let ctx_params = LlamaContextParams::default()
+            .with_n_ctx(std::num::NonZeroU32::new(ctx_size))
+            .with_n_batch(ctx_size);
 
         let inner = ModelAndContextInnerTryBuilder {
             model,
@@ -245,8 +262,38 @@ impl LlamaCppGenerator {
             decoder: encoding_rs::UTF_8.new_decoder(),
             sampler,
             sampling: SamplingParams::default(),
+            ctx_size,
+            history_events: HISTORY_WINDOW,
         })
     }
+
+    /// How many tokens `messages` take once rendered through the model's
+    /// chat template - what `run_completion` will actually decode.
+    fn prompt_token_count(&self, messages: &[ChatMessage]) -> Result<usize> {
+        let llama_messages = to_llama_messages(messages.to_vec())?;
+        self.inner.with(|fields| {
+            let model = fields.model;
+            let tmpl = model
+                .chat_template(None)
+                .map_err(|e| StoryError::Prompt(e.to_string()))?;
+            let prompt = model
+                .apply_chat_template(&tmpl, &llama_messages, true)
+                .map_err(|e| StoryError::Prompt(e.to_string()))?;
+            let tokens = model
+                .str_to_token(&prompt, AddBos::Always)
+                .map_err(|e| StoryError::Prompt(e.to_string()))?;
+            Ok(tokens.len())
+        })
+    }
+}
+
+/// Convert our backend-agnostic messages into llama-cpp-2's type.
+fn to_llama_messages(messages: Vec<ChatMessage>) -> Result<Vec<LlamaChatMessage>> {
+    messages
+        .into_iter()
+        .map(|m| LlamaChatMessage::new(m.role.as_str().to_string(), m.content))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| StoryError::Prompt(e.to_string()))
 }
 
 impl StoryGenerator for LlamaCppGenerator {
@@ -266,8 +313,26 @@ impl StoryGenerator for LlamaCppGenerator {
         check: Option<&CheckOutcome>,
         journey: Option<&Journey>,
     ) -> Result<String> {
-        let messages =
-            crate::prompt::build_chat_messages_with_rulings(state, player_input, check, journey);
+        // Start from the configured history length and drop the oldest
+        // exchange until the prompt, plus room for the reply, fits the
+        // context window. Memory shrinks gracefully instead of the decode
+        // failing (or, past the batch size, aborting the process).
+        let budget = (self.ctx_size as usize)
+            .saturating_sub(self.sampling.max_tokens + PROMPT_MARGIN_TOKENS);
+        let mut window = self.history_events;
+        let messages = loop {
+            let messages = crate::prompt::build_chat_messages_windowed(
+                state,
+                player_input,
+                check,
+                journey,
+                window,
+            );
+            if window == 0 || self.prompt_token_count(&messages)? <= budget {
+                break messages;
+            }
+            window = window.saturating_sub(2);
+        };
         run_completion(
             &mut self.inner,
             &mut self.decoder,
@@ -351,11 +416,7 @@ fn run_completion(
     // let the model apply its own chat template. This is what lets an
     // instruct model reliably emit an end-of-turn token instead of rambling
     // to `max_tokens` every response.
-    let llama_messages: std::result::Result<Vec<LlamaChatMessage>, _> = messages
-        .into_iter()
-        .map(|m| LlamaChatMessage::new(m.role.as_str().to_string(), m.content))
-        .collect();
-    let llama_messages = llama_messages.map_err(|e| StoryError::Prompt(e.to_string()))?;
+    let llama_messages = to_llama_messages(messages)?;
 
     inner.with_mut(|fields| {
         let model = fields.model;
@@ -371,6 +432,25 @@ fn run_completion(
         let tokens = model
             .str_to_token(&prompt, AddBos::Always)
             .map_err(|e| StoryError::Prompt(e.to_string()))?;
+
+        // Refuse, politely, what the context cannot hold. Decoding it would
+        // either fail or trip a llama.cpp assertion that aborts the process.
+        let n_ctx = ctx.n_ctx() as usize;
+        if tokens.len() + max_tokens > n_ctx {
+            return Err(StoryError::Inference(format!(
+                "{purpose}: the prompt is {} tokens, which leaves no room for a {max_tokens}-token \
+                 reply in a {n_ctx}-token context",
+                tokens.len()
+            )));
+        }
+
+        if std::env::var_os("STORYTELLER_PROMPT_TOKENS").is_some() {
+            eprintln!(
+                "[tokens] {purpose}: prompt {} of {} (generation up to {max_tokens})",
+                tokens.len(),
+                ctx.n_ctx()
+            );
+        }
 
         // Each call re-decodes the full prompt from scratch rather than
         // incrementally extending a previous KV cache, so start from a clean

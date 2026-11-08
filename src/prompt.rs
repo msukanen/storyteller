@@ -13,10 +13,16 @@ use crate::checks::CheckOutcome;
 use crate::domain::{Character, GameState, StoryEvent};
 use crate::world::{Departure, Journey, TravelRuling};
 
-/// How many recent events to include as context. Local models have finite
-/// context windows, so this is a naive sliding window - swap in
-/// summarization later if sessions run long.
-const HISTORY_WINDOW: usize = 12;
+/// How many recent events to include as context by default. A sliding
+/// window - swap in summarization later if sessions run very long.
+///
+/// 40 events is about 20 exchanges: more than any context actually holds at
+/// 4096 tokens, which is the point - the generator drops the oldest events
+/// whenever a prompt would not fit, so the effective memory is whatever the
+/// context allows (roughly 10 turns at 4096, 24 at 8192). At the old default
+/// of 12 a fact told 10 turns earlier was gone and the narrator invented a
+/// confident answer instead (see `examples/recall_probe.rs`).
+pub const HISTORY_WINDOW: usize = 40;
 
 const SYSTEM_PROMPT: &str = "You are a game master narrating an interactive story. \
 Respond in 2-3 vivid paragraphs. Stay in character as narrator, never break \
@@ -132,6 +138,18 @@ pub fn build_chat_messages_with_rulings(
     check: Option<&CheckOutcome>,
     journey: Option<&Journey>,
 ) -> Vec<ChatMessage> {
+    build_chat_messages_windowed(state, player_input, check, journey, HISTORY_WINDOW)
+}
+
+/// Like `build_chat_messages_with_rulings`, with an explicit number of recent
+/// history events to include (`history_events`).
+pub fn build_chat_messages_windowed(
+    state: &GameState,
+    player_input: &str,
+    check: Option<&CheckOutcome>,
+    journey: Option<&Journey>,
+    history_events: usize,
+) -> Vec<ChatMessage> {
     let mut system = String::new();
     system.push_str(SYSTEM_PROMPT);
     system.push_str("\n\n");
@@ -234,7 +252,7 @@ pub fn build_chat_messages_with_rulings(
         content: system,
     }];
 
-    for event in state.recent_history(HISTORY_WINDOW) {
+    for event in state.recent_history(history_events) {
         let (role, text) = match event {
             StoryEvent::PlayerInput { text } => (ChatRole::User, text),
             StoryEvent::Narration { text } => (ChatRole::Assistant, text),
