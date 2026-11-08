@@ -236,6 +236,11 @@ impl LlamaCppGenerator {
         // The prompt is decoded in one call, so it must be at least as big
         // as the context; the default of 2048 was within ~100 tokens of
         // being hit by an ordinary 12-event history (the old default).
+        //
+        // `n_ubatch` (how prompts are chunked internally) stays at
+        // llama.cpp's 512: on an RTX 4060, 1024 was no faster and 2048 was
+        // ~9% slower at prefill and ~16% slower at generation, for 4x the
+        // compute buffer. Prefill is compute-bound at ~2000 tok/s.
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(std::num::NonZeroU32::new(ctx_size))
             .with_n_batch(ctx_size);
@@ -444,13 +449,10 @@ fn run_completion(
             )));
         }
 
-        if std::env::var_os("STORYTELLER_PROMPT_TOKENS").is_some() {
-            eprintln!(
-                "[tokens] {purpose}: prompt {} of {} (generation up to {max_tokens})",
-                tokens.len(),
-                ctx.n_ctx()
-            );
-        }
+        // Opt-in timing diagnostic: one line per pass with the prompt size,
+        // how long prefill took, and how fast tokens came out.
+        let timing = std::env::var_os("STORYTELLER_PROMPT_TOKENS").is_some();
+        let prefill_started = std::time::Instant::now();
 
         // Each call re-decodes the full prompt from scratch rather than
         // incrementally extending a previous KV cache, so start from a clean
@@ -469,12 +471,19 @@ fn run_completion(
         ctx.decode(&mut batch)
             .map_err(|e| StoryError::Inference(e.to_string()))?;
 
+        // GPU work is asynchronous: `decode` can return before the prompt
+        // has actually been processed, and only sampling (which needs the
+        // logits) waits for it. So "prefill" is timed up to the first token.
+        let mut first_token_at: Option<std::time::Instant> = None;
+        let mut generated = 0usize;
+
         let mut n_past = tokens.len() as i32;
         let mut output = String::new();
         let mut hit_eog = false;
 
         for _ in 0..max_tokens {
             let token = sampler.sample(ctx, batch.n_tokens() - 1);
+            first_token_at.get_or_insert_with(std::time::Instant::now);
             sampler.accept(token);
 
             if model.is_eog_token(token) {
@@ -494,6 +503,19 @@ fn run_completion(
             ctx.decode(&mut batch)
                 .map_err(|e| StoryError::Inference(e.to_string()))?;
             n_past += 1;
+            generated += 1;
+        }
+
+        if timing {
+            let first = first_token_at.unwrap_or_else(std::time::Instant::now);
+            let prefill_ms = first.duration_since(prefill_started).as_secs_f64() * 1000.0;
+            let generation_ms = first.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[timing] {purpose}: prompt {} of {} tokens, prefill {prefill_ms:.0} ms, \
+                 generated {generated} in {generation_ms:.0} ms",
+                tokens.len(),
+                ctx.n_ctx()
+            );
         }
 
         // Cheap diagnostic: tells you whether a cut-off response is because
