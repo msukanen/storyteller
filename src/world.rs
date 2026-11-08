@@ -163,6 +163,24 @@ impl GameState {
         })
     }
 
+    /// The stored name of `destination` if it is a known place directly
+    /// adjacent to where the player stands (and not the current place):
+    /// somewhere they can walk to right now. Used to remember what the
+    /// referee thought the player was going for.
+    pub fn adjacent_destination(&self, destination: &str) -> Option<String> {
+        let cur = self.current_location_index()?;
+        let dest = self.find_location(destination.trim())?;
+        if dest == cur {
+            return None;
+        }
+        let name = &self.locations[dest].name;
+        self.locations[cur]
+            .exits
+            .iter()
+            .any(|e| same(e, name))
+            .then(|| name.clone())
+    }
+
     /// Everything the narrator needs to know about the player's intended
     /// destination: out of reach (`Blocked`), or reachable with some
     /// characters staying behind (`Leaving`). `None` when there is nothing
@@ -511,6 +529,21 @@ mod tests {
         assert!(state.resolve_travel("  ").is_none());
 
         assert!(GameState::new("No map").resolve_travel("Cavern").is_none());
+    }
+
+    #[test]
+    fn adjacent_destination_is_a_known_neighbor_only() {
+        let state = world();
+
+        assert_eq!(state.adjacent_destination("the tunnel").as_deref(), Some("Tunnel"));
+        assert_eq!(
+            state.adjacent_destination("old watchtower").as_deref(),
+            Some("Old Watchtower")
+        );
+        assert!(state.adjacent_destination("Cavern").is_none()); // two steps
+        assert!(state.adjacent_destination("Cave Entrance").is_none()); // here
+        assert!(state.adjacent_destination("Hidden Grotto").is_none()); // unknown
+        assert!(GameState::new("No map").adjacent_destination("Tunnel").is_none());
     }
 
     #[test]

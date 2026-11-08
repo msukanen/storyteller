@@ -80,6 +80,7 @@ fn main() -> Result<()> {
                 "input": input,
                 "narration": result.narration,
                 "moved_to": result.changes.moved_to,
+                "move_inferred": result.move_inferred,
                 "location": session.state().current_location,
             });
             writeln!(out, "{line}")?;

@@ -7,7 +7,7 @@
 //! with it. `examples/play.rs` is a minimal example of code sitting on top
 //! of this layer.
 
-use crate::changes::AppliedChanges;
+use crate::changes::{AppliedChanges, StateDelta};
 use crate::checks::CheckOutcome;
 use crate::domain::{Character, GameState, StoryEvent};
 use crate::error::{Result, StoryError};
@@ -33,6 +33,10 @@ pub struct TurnResult {
     /// Set when the player tried to reach a known place that is out of
     /// reach from where they stand; the narrator was told they can't arrive.
     pub travel: Option<TravelRuling>,
+    /// True when `changes.moved_to` was not reported by the extraction pass
+    /// but inferred from the referee's read of the action plus the narration
+    /// (see `act_detailed`).
+    pub move_inferred: bool,
     /// Set if the pre-narration referee pass failed outright; the action was
     /// then narrated without a check.
     pub check_error: Option<String>,
@@ -123,19 +127,26 @@ impl<G: StoryGenerator> StorySession<G> {
             .player_character()
             .is_some_and(|player| !player.stats.is_empty());
         let has_map = self.state.current_location.is_some();
-        let (check, journey, check_error) = if has_stats || has_map {
+        let (check, journey, intended, check_error) = if has_stats || has_map {
             match self.generator.assess_action(&self.state, &player_input) {
                 Ok(assessment) => {
                     let journey = assessment
                         .travel_to
                         .as_deref()
                         .and_then(|place| self.state.plan_journey(place));
-                    (assessment.resolve(&self.state), journey, None)
+                    // Remember a reachable destination even when nobody is
+                    // left behind (then there is no `Journey`): it backs up
+                    // the extraction pass below.
+                    let intended = assessment
+                        .travel_to
+                        .as_deref()
+                        .and_then(|place| self.state.adjacent_destination(place));
+                    (assessment.resolve(&self.state), journey, intended, None)
                 }
-                Err(e) => (None, None, Some(e.to_string())),
+                Err(e) => (None, None, None, Some(e.to_string())),
             }
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
         let narration = self.generator.generate_with_rulings(
@@ -153,14 +164,34 @@ impl<G: StoryGenerator> StorySession<G> {
             text: narration.clone(),
         });
 
-        let (changes, extraction_error) =
-            match self
-                .generator
-                .extract_changes(&self.state, &player_input, &narration)
+        let (mut delta, extraction_error) = match self
+            .generator
+            .extract_changes(&self.state, &player_input, &narration)
+        {
+            Ok(delta) => (delta, None),
+            Err(e) => (StateDelta::default(), Some(e.to_string())),
+        };
+
+        // The extraction pass sometimes misses a move the story clearly
+        // made (about 1 turn in 20 with the local 8B model), leaving the
+        // game at the old place while the narration is at the new one.
+        // Back it up: if the referee saw the player heading for an adjacent
+        // place, nothing stopped them (no failed check), and the narration
+        // does mention that place, count the move. Done before applying the
+        // delta so objects introduced on arrival land in the new place.
+        let mut move_inferred = false;
+        if let Some(destination) = intended.as_deref() {
+            let attempt_failed = check.as_ref().is_some_and(|c| !c.success);
+            if delta.moved_to.is_none()
+                && !attempt_failed
+                && crate::changes::mentions_name(&narration, destination)
             {
-                Ok(delta) => (delta.apply_to(&mut self.state), None),
-                Err(e) => (AppliedChanges::default(), Some(e.to_string())),
-            };
+                delta.moved_to = Some(destination.to_string());
+                move_inferred = true;
+            }
+        }
+        let changes = delta.apply_to(&mut self.state);
+        let move_inferred = move_inferred && changes.moved_to.is_some();
 
         // Off-screen NPCs carry on along their patrol routes.
         self.state.advance_patrols();
@@ -171,6 +202,7 @@ impl<G: StoryGenerator> StorySession<G> {
             extraction_error,
             check,
             travel,
+            move_inferred,
             check_error,
         })
     }
@@ -548,6 +580,132 @@ mod tests {
         // Not a blocked trip, so no travel ruling is reported, and the move
         // itself still comes from the extraction pass, not from this note.
         assert!(turn.travel.is_none());
+    }
+
+    /// A referee that sees the player heading into the tunnel, a narrator
+    /// that writes `narration`, and an extraction pass that reports nothing
+    /// (or fails): the "extraction missed the move" situation.
+    struct MissedMove {
+        narration: &'static str,
+        assessment: ActionCheck,
+        extraction: Option<StateDelta>, // None = the pass fails
+    }
+
+    impl MissedMove {
+        fn into_tunnel(narration: &'static str) -> Self {
+            Self {
+                narration,
+                assessment: ActionCheck {
+                    travel_to: Some("Winding Tunnel".to_string()),
+                    ..Default::default()
+                },
+                extraction: Some(StateDelta::default()),
+            }
+        }
+    }
+
+    impl StoryGenerator for MissedMove {
+        fn generate(
+            &mut self,
+            _state: &GameState,
+            _player_input: &str,
+            _check: Option<&CheckOutcome>,
+        ) -> Result<String> {
+            Ok(self.narration.to_string())
+        }
+
+        fn assess_action(&mut self, _state: &GameState, _input: &str) -> Result<ActionCheck> {
+            Ok(self.assessment.clone())
+        }
+
+        fn extract_changes(
+            &mut self,
+            _state: &GameState,
+            _input: &str,
+            _narration: &str,
+        ) -> Result<StateDelta> {
+            self.extraction
+                .clone()
+                .ok_or_else(|| StoryError::Inference("boom".to_string()))
+        }
+    }
+
+    fn ember_session(generator: MissedMove) -> StorySession<MissedMove> {
+        use crate::scenario::Scenario;
+        Scenario::from_toml_str(include_str!("../scenarios/ember_hills.toml"))
+            .unwrap()
+            .into_session(generator)
+    }
+
+    #[test]
+    fn a_move_the_extraction_pass_missed_is_inferred_from_the_referee_and_narration() {
+        let mut session = ember_session(MissedMove::into_tunnel(
+            "You duck into the Winding Tunnel and the torchlight fades.",
+        ));
+
+        let turn = session.act_detailed("I head into the tunnel.").unwrap();
+
+        assert_eq!(turn.changes.moved_to.as_deref(), Some("Winding Tunnel"));
+        assert!(turn.move_inferred);
+        assert_eq!(session.state().current_location.as_deref(), Some("Winding Tunnel"));
+        // The scene's objects came along (the tunnel's authored lantern).
+        assert!(session.state().scene_objects.contains(&"rusty lantern".to_string()));
+    }
+
+    #[test]
+    fn an_extraction_failure_still_gets_the_move() {
+        let mut generator = MissedMove::into_tunnel("You step into the winding tunnel.");
+        generator.extraction = None;
+        let mut session = ember_session(generator);
+
+        let turn = session.act_detailed("I go in.").unwrap();
+
+        assert!(turn.extraction_error.is_some());
+        assert!(turn.move_inferred);
+        assert_eq!(session.state().current_location.as_deref(), Some("Winding Tunnel"));
+    }
+
+    #[test]
+    fn no_move_is_inferred_when_the_narration_never_goes_there() {
+        // A referee misfire: the player only looked at the tunnel.
+        let mut session = ember_session(MissedMove::into_tunnel(
+            "You squint at the dark opening, but the cave mouth keeps you here.",
+        ));
+
+        let turn = session.act_detailed("I look at the tunnel.").unwrap();
+
+        assert!(!turn.move_inferred);
+        assert!(turn.changes.moved_to.is_none());
+        assert_eq!(session.state().current_location.as_deref(), Some("Cave Entrance"));
+    }
+
+    #[test]
+    fn no_move_is_inferred_after_a_failed_check() {
+        let mut generator = MissedMove::into_tunnel("You fail to force your way into the Winding Tunnel.");
+        generator.assessment.stat = Some("strength".to_string());
+        generator.assessment.difficulty = Some(25.0); // Kael has 12
+        let mut session = ember_session(generator);
+
+        let turn = session.act_detailed("I force my way into the tunnel.").unwrap();
+
+        assert!(turn.check.is_some_and(|c| !c.success));
+        assert!(!turn.move_inferred);
+        assert_eq!(session.state().current_location.as_deref(), Some("Cave Entrance"));
+    }
+
+    #[test]
+    fn a_move_the_extraction_pass_did_report_is_not_flagged_as_inferred() {
+        let mut generator = MissedMove::into_tunnel("You enter the Winding Tunnel.");
+        generator.extraction = Some(StateDelta {
+            moved_to: Some("Winding Tunnel".to_string()),
+            ..Default::default()
+        });
+        let mut session = ember_session(generator);
+
+        let turn = session.act_detailed("I go in.").unwrap();
+
+        assert_eq!(turn.changes.moved_to.as_deref(), Some("Winding Tunnel"));
+        assert!(!turn.move_inferred);
     }
 
     #[test]

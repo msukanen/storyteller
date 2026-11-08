@@ -372,6 +372,18 @@ pub(crate) fn names_match(a: &str, b: &str) -> bool {
     ta.iter().all(|t| tb.contains(t)) || tb.iter().all(|t| ta.contains(t))
 }
 
+/// Does `text` mention the thing called `name`? True when every word of
+/// the name occurs in the text (case, articles and simple plurals ignored),
+/// so "the Winding Tunnel" is found in "you duck into the winding tunnel".
+pub(crate) fn mentions_name(text: &str, name: &str) -> bool {
+    let wanted = tokens(name);
+    if wanted.is_empty() {
+        return false;
+    }
+    let present = tokens(text);
+    wanted.iter().all(|w| present.contains(w))
+}
+
 /// Does the name's last word look plural ("wall torches", "boots")? Used to
 /// decide whether taking one thing empties the scene of it. A false
 /// positive just leaves an object in the scene.
