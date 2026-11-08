@@ -48,6 +48,10 @@ pub struct TravelRuling {
     pub from: String,
     /// The places that *are* within reach from here.
     pub reachable: Vec<String>,
+    /// The first stop on the shortest known way to the destination, when
+    /// the map connects them - something in-world for the narrator to point
+    /// the player toward instead of talking about distances.
+    pub via: Option<String>,
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -124,6 +128,7 @@ impl GameState {
         if dest == cur {
             return None;
         }
+        let via = self.first_step_towards(cur, dest);
         let from = &self.locations[cur];
         let dest = &self.locations[dest];
         if from.exits.iter().any(|e| same(e, &dest.name)) {
@@ -133,7 +138,39 @@ impl GameState {
             destination: dest.name.clone(),
             from: from.name.clone(),
             reachable: from.exits.clone(),
+            via,
         })
+    }
+
+    /// Breadth-first search over the exits: the name of the first place to
+    /// go through on a shortest route from `from` to `to`, if there is one.
+    fn first_step_towards(&self, from: usize, to: usize) -> Option<String> {
+        let index_of = |name: &str| self.locations.iter().position(|l| same(&l.name, name));
+        let mut seen = vec![false; self.locations.len()];
+        seen[from] = true;
+        let mut queue = std::collections::VecDeque::new();
+        for exit in &self.locations[from].exits {
+            if let Some(i) = index_of(exit) {
+                if !seen[i] {
+                    seen[i] = true;
+                    queue.push_back((i, i));
+                }
+            }
+        }
+        while let Some((at, first)) = queue.pop_front() {
+            if at == to {
+                return Some(self.locations[first].name.clone());
+            }
+            for exit in &self.locations[at].exits {
+                if let Some(i) = index_of(exit) {
+                    if !seen[i] {
+                        seen[i] = true;
+                        queue.push_back((i, first));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Try to move the player to `target`. `description` is the narrator's
@@ -404,6 +441,13 @@ mod tests {
         assert_eq!(ruling.destination, "Cavern");
         assert_eq!(ruling.from, "Cave Entrance");
         assert_eq!(ruling.reachable, vec!["Tunnel", "Old Watchtower"]);
+        // ...and the way there starts through the Tunnel.
+        assert_eq!(ruling.via.as_deref(), Some("Tunnel"));
+
+        // A place the map does not connect has no route.
+        let mut state = world();
+        state.locations.push(Location::new("Moon Base"));
+        assert_eq!(state.resolve_travel("Moon Base").unwrap().via, None);
 
         // Adjacent, hinted-but-adjacent, here, and never-heard-of places
         // all pass without a ruling.

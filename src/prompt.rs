@@ -245,16 +245,20 @@ pub fn build_chat_messages_with_rulings(
 /// phrased as an instruction to the narrator. Names the places that *are*
 /// within reach so the narrator has something to do instead.
 fn travel_ruling_text(who: &str, ruling: &TravelRuling) -> String {
-    let reachable = if ruling.reachable.is_empty() {
-        "nowhere else yet".to_string()
-    } else {
-        ruling.reachable.join(", ")
+    // Something in-world to say instead of talking about distance: the first
+    // stop on the way, or else just where {who} can go from here.
+    let way = match (&ruling.via, ruling.reachable.is_empty()) {
+        (Some(via), _) => format!("the way there leads through {via}"),
+        (None, false) => format!("from here {who} can go to {}", ruling.reachable.join(", ")),
+        (None, true) => format!("{who} has no idea how to get there"),
     };
     format!(
-        "(Game ruling, not part of the player's words: {who} is at {from}, and {dest} is too far \
-         away to reach in one move. Do not narrate {who} arriving at or being in {dest}; {who} \
-         is still at {from} when this beat ends. Narrate {who} setting off, working out the \
-         way, or realizing how far it is. From here {who} can reach: {reachable}.)",
+        "(Game ruling, not part of the player's words: {who} is at {from}, and {dest} is not \
+         somewhere {who} can get to right now. Do not narrate {who} walking, climbing or \
+         travelling toward it, arriving there, or being there; none of the trip happens in this \
+         beat. Instead have {who} pause and think about how to get there ({way}), or be told \
+         the way by someone nearby, and end the beat with {who} still at {from}. Speak only \
+         inside the story: never mention moves, turns, steps, distance, or game rules.)",
         from = ruling.from,
         dest = ruling.destination,
     )
@@ -792,6 +796,7 @@ mod tests {
             destination: "Old Watchtower".to_string(),
             from: "Tunnel".to_string(),
             reachable: vec!["Cave Entrance".to_string()],
+            via: Some("Cave Entrance".to_string()),
         };
 
         let messages = build_chat_messages_with_rulings(&state, "I climb the tower.", None, Some(&far));
@@ -799,9 +804,21 @@ mod tests {
 
         assert!(last.starts_with("I climb the tower."));
         assert!(last.contains("Game ruling"));
-        assert!(last.contains("Old Watchtower is too far away"));
+        assert!(last.contains("Old Watchtower is not somewhere Kael can get to right now"));
         assert!(last.contains("still at Tunnel"));
-        assert!(last.contains("can reach: Cave Entrance"));
+        assert!(last.contains("the way there leads through Cave Entrance"));
+        // The ruling must not hand the narrator game vocabulary to repeat.
+        assert!(!last.contains("too far"));
+        assert!(!last.contains("one move"));
+
+        // No route known: fall back to where the player can go from here.
+        let lost = TravelRuling { via: None, ..far.clone() };
+        let text = &build_chat_messages_with_rulings(&state, "I go.", None, Some(&lost))
+            .last()
+            .unwrap()
+            .content
+            .clone();
+        assert!(text.contains("from here Kael can go to Cave Entrance"));
 
         // Without a ruling the final turn is exactly what the player typed.
         let plain = build_chat_messages_with_rulings(&state, "I wave.", None, None);

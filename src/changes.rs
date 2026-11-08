@@ -133,7 +133,7 @@ impl StateDelta {
             }
         }
         for name in clean(&self.places_hinted) {
-            if is_character(state, &name) {
+            if is_character(state, &name) || echoes_current_place(state, &name) {
                 applied.rejected.push(name);
             } else if let Some(stored) = state.add_hint(&name) {
                 applied.hinted.push(stored);
@@ -281,18 +281,35 @@ const MAX_OBJECT_WORDS: usize = 5;
 /// moisture" is "droplets", so scenery). Names longer than
 /// `MAX_OBJECT_WORDS` are treated as rambling descriptions, not objects.
 fn is_scenery(name: &str) -> bool {
-    let words: Vec<&str> = name.split_whitespace().collect();
-    if words.is_empty() || words.len() > MAX_OBJECT_WORDS {
+    if name.split_whitespace().count() > MAX_OBJECT_WORDS {
         return true;
     }
+    match head_noun(name) {
+        Some(head) => SCENERY_HEADS.contains(&head.as_str()),
+        None => true,
+    }
+}
+
+/// The head noun of a name, stemmed: the last word, or the last word
+/// before "of". `None` for a blank name.
+fn head_noun(name: &str) -> Option<String> {
+    let words: Vec<&str> = name.split_whitespace().collect();
     let head_words = match words.iter().position(|w| w.eq_ignore_ascii_case("of")) {
         Some(0) | None => &words[..],
         Some(i) => &words[..i],
     };
-    match head_words.last().map(|w| stem(w)) {
-        Some(head) => SCENERY_HEADS.contains(&head.as_str()),
-        None => true,
-    }
+    head_words.last().map(|w| stem(w))
+}
+
+/// Is `name` just the narrator re-mentioning the kind of place the player
+/// is standing in ("the main tunnel" while in the "Winding Tunnel")? Such a
+/// mention is not a new place to go to: both names end in the same generic
+/// place noun.
+fn echoes_current_place(state: &GameState, name: &str) -> bool {
+    let (Some(here), Some(head)) = (state.current_location(), head_noun(name)) else {
+        return false;
+    };
+    SCENERY_HEADS.contains(&head.as_str()) && head_noun(&here.name).as_deref() == Some(&head)
 }
 
 /// Trim, drop blanks, and cap the list length.
@@ -657,6 +674,33 @@ mod tests {
         );
         assert_eq!(applied.rejected.len(), junk.len());
         assert!(applied.rejected.contains(&"stone walls".to_string()));
+    }
+
+    #[test]
+    fn re_mentioning_the_current_kind_of_place_is_not_a_new_hint() {
+        let mut state = state_with_map();
+        state.move_player("Tunnel", None);
+
+        let delta = StateDelta {
+            places_hinted: vec!["the main tunnel".to_string(), "Old Watchtower".to_string()],
+            ..Default::default()
+        };
+        let applied = delta.apply_to(&mut state);
+
+        // "main tunnel" echoes the Tunnel the player is in; the watchtower
+        // is genuinely new.
+        assert_eq!(applied.rejected, vec!["the main tunnel"]);
+        assert_eq!(applied.hinted, vec!["Old Watchtower"]);
+        assert!(state.find_location("main tunnel").is_some()); // it matches "Tunnel"
+
+        // A different kind of place with a tunnel-ish name elsewhere is fine
+        // when the player is not standing in one.
+        state.move_player("Cave Entrance", None);
+        let delta = StateDelta {
+            places_hinted: vec!["Smugglers Cave".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(delta.apply_to(&mut state).hinted, vec!["Smugglers Cave"]);
     }
 
     #[test]
