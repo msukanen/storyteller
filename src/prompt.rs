@@ -398,9 +398,11 @@ single JSON object and nothing else.
 
 Keys (each a list of short singular noun phrases such as \"wall torch\" or \"rusty key\"; \
 no articles, no counts):
-- \"scene_added\": portable or usable objects the narration newly mentions in the scene. \
-Skip scenery that cannot be picked up or used (walls, darkness, air). \
-Never list people or creatures.
+- \"scene_added\": distinct objects the narration newly mentions that a person could pick up, \
+carry or use by hand, such as a lantern, a rope, a key or a barrel. NOT scenery or atmosphere: \
+never list walls, floors, ceilings, ground, air, darkness, shadows, light, smoke, dust, water, \
+drips, sounds, smells, the cave or tunnel itself, or vague words like \"things\". \
+Never list people or creatures. When unsure, leave it out.
 - \"gained\": items the player's character has in their possession as a result of this turn \
 (picked up, received, found and kept). Not items that are merely seen or mentioned.
 - \"lost\": items the player's character no longer has at all (dropped, given away, \

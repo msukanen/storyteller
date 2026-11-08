@@ -143,8 +143,10 @@ impl StateDelta {
 
         for name in clean(&self.scene_added) {
             // People aren't objects: a character mentioned in the narration
-            // must not become something that can be picked up.
-            if is_character(state, &name) {
+            // must not become something that can be picked up. Neither is
+            // scenery - small models list "darkness" and "stone walls" no
+            // matter what the prompt says, so this is enforced here.
+            if is_character(state, &name) || is_scenery(&name) {
                 applied.rejected.push(name);
                 continue;
             }
@@ -251,6 +253,46 @@ impl AppliedChanges {
 /// Does `name` refer to one of the session's characters (player or NPC)?
 fn is_character(state: &GameState, name: &str) -> bool {
     state.characters.iter().any(|c| names_match(&c.name, name))
+}
+
+/// Head nouns (singular, as `stem` produces them) of things that are part of
+/// the setting or the atmosphere rather than objects a character could pick
+/// up or use: structure, ground, weather, light, sounds and smells, vague
+/// placeholders, and the places themselves. Matched against the *head* of a
+/// name, so "stone walls" is scenery but "wall torch" is not, and "flask of
+/// water" is an item while "water" is not.
+const SCENERY_HEADS: &[&str] = &[
+    "wall", "floor", "ceiling", "roof", "ground", "earth", "dirt", "soil", "air", "darkness",
+    "dark", "shadow", "light", "torchlight", "firelight", "moonlight", "glow", "flame", "smoke",
+    "dust", "mist", "fog", "haze", "water", "droplet", "drip", "moisture", "damp", "sound",
+    "noise", "echo", "silence", "smell", "scent", "odor", "odour", "cold", "warmth", "heat",
+    "breeze", "wind", "sky", "cloud", "sun", "moon", "star", "thing", "something", "stuff",
+    "item", "object", "tunnel", "passage", "passageway", "corridor", "cave", "cavern", "room",
+    "chamber", "hall", "entrance", "exit", "path", "trail", "decay", "rot", "mold", "mildew",
+    "dampness", "step", "stair", "staircase", "mark", "crack",
+];
+
+/// Longest object name worth tracking, in words.
+const MAX_OBJECT_WORDS: usize = 5;
+
+/// Is this proposed scene object really scenery, atmosphere or a vague
+/// placeholder? Looks at the head noun: the last word, or the last word
+/// before "of" ("flask of water" is a "flask", so an item; "droplets of
+/// moisture" is "droplets", so scenery). Names longer than
+/// `MAX_OBJECT_WORDS` are treated as rambling descriptions, not objects.
+fn is_scenery(name: &str) -> bool {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    if words.is_empty() || words.len() > MAX_OBJECT_WORDS {
+        return true;
+    }
+    let head_words = match words.iter().position(|w| w.eq_ignore_ascii_case("of")) {
+        Some(0) | None => &words[..],
+        Some(i) => &words[..i],
+    };
+    match head_words.last().map(|w| stem(w)) {
+        Some(head) => SCENERY_HEADS.contains(&head.as_str()),
+        None => true,
+    }
 }
 
 /// Trim, drop blanks, and cap the list length.
@@ -589,6 +631,46 @@ mod tests {
         assert!(parsed.places_hinted.is_empty());
         assert_eq!(parsed.joined_party, vec!["Mira"]);
         assert!(parsed.place_description.is_none());
+    }
+
+    #[test]
+    fn scenery_and_atmosphere_never_become_scene_objects() {
+        let mut state = state_with_player();
+        // The list a real 8B model produced for one tunnel turn, plus real
+        // objects that must survive.
+        let junk = [
+            "damp earth", "smoke", "stone walls", "uneven floor", "darkness", "things",
+            "tiny droplets of moisture", "the air", "faint torchlight", "a very long rambling description of rocks",
+        ];
+        let real = ["rusty lantern", "wall torch", "flask of water", "stone archway", "coil of rope"];
+        let all: Vec<String> = junk.iter().chain(real.iter()).map(|s| s.to_string()).collect();
+        let mut proposed = StateDelta::default();
+        proposed.scene_added = all[..8].to_vec();
+        let mut applied = proposed.apply_to(&mut state);
+        proposed.scene_added = all[8..].to_vec();
+        let second = proposed.apply_to(&mut state);
+        applied.rejected.extend(second.rejected);
+
+        assert_eq!(
+            state.scene_objects,
+            vec!["rusty lantern", "wall torch", "flask of water", "stone archway", "coil of rope"]
+        );
+        assert_eq!(applied.rejected.len(), junk.len());
+        assert!(applied.rejected.contains(&"stone walls".to_string()));
+    }
+
+    #[test]
+    fn is_scenery_looks_at_the_head_noun_not_any_word() {
+        assert!(is_scenery("stone walls"));
+        assert!(is_scenery("the cave entrance"));
+        assert!(is_scenery("droplets of moisture"));
+        assert!(is_scenery("smooth stone steps"));
+        assert!(is_scenery("scratch mark"));
+        assert!(!is_scenery("jagged rock"));
+        assert!(!is_scenery("wall torch"));
+        assert!(!is_scenery("bucket of water"));
+        assert!(!is_scenery("light crossbow"));
+        assert!(is_scenery(""));
     }
 
     #[test]
