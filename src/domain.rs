@@ -55,6 +55,11 @@ pub struct Character {
     /// Index into `patrol` of the stop the character is currently at.
     #[serde(default)]
     pub patrol_pos: usize,
+    /// Introduced by the narration during play (a "huddled figure", a
+    /// "raspy voice") rather than authored in the scenario. Tracked so such
+    /// presences stay put and consistent, and cleaned up when they leave.
+    #[serde(default)]
+    pub emergent: bool,
 }
 
 impl Character {
@@ -74,6 +79,7 @@ impl Character {
             follows_player: false,
             patrol: Vec::new(),
             patrol_pos: 0,
+            emergent: false,
         }
     }
 

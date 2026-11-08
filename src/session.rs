@@ -709,6 +709,46 @@ mod tests {
     }
 
     #[test]
+    fn an_introduced_presence_persists_and_is_left_behind_like_any_npc() {
+        use crate::changes::NewCharacter;
+        let mut generator = MissedMove::into_tunnel("You go into the Winding Tunnel.");
+        generator.extraction = Some(StateDelta {
+            moved_to: Some("Winding Tunnel".to_string()),
+            new_characters: vec![NewCharacter::Described {
+                name: "the huddled figure".to_string(),
+                description: Some("a still figure in the shadows".to_string()),
+            }],
+            ..Default::default()
+        });
+        let mut session = ember_session(generator);
+
+        let turn = session.act_detailed("I head into the tunnel.").unwrap();
+
+        // It appeared in the place the player just entered...
+        assert_eq!(turn.changes.introduced, vec!["huddled figure"]);
+        let here: Vec<String> = session
+            .state()
+            .characters_here()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(here.contains(&"huddled figure".to_string()));
+        // ...and survives a save/load round trip as an emergent character.
+        let restored = StorySession::<MissedMove>::state_from_json(&session.to_json().unwrap()).unwrap();
+        assert!(restored.characters.iter().any(|c| c.emergent && c.name == "huddled figure"));
+
+        // Going back to the entrance leaves it in the tunnel.
+        session.state_mut().move_player("Cave Entrance", None);
+        let here: Vec<String> = session
+            .state()
+            .characters_here()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(!here.contains(&"huddled figure".to_string()));
+    }
+
+    #[test]
     fn without_stats_or_a_map_the_referee_is_not_asked() {
         let generator = TravelGenerator {
             travel_to: "Anywhere",

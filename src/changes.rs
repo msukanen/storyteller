@@ -23,6 +23,14 @@ const MAX_ITEMS_PER_FIELD: usize = 8;
 /// without limit over a long session. Oldest entries are dropped first.
 const MAX_SCENE_OBJECTS: usize = 24;
 
+/// Upper bound on narration-introduced characters alive at once. Past it the
+/// oldest one that is not with the player is forgotten to make room.
+const MAX_EMERGENT_CHARACTERS: usize = 6;
+
+/// Longest label / description accepted for a new character.
+const MAX_CHARACTER_NAME_WORDS: usize = 4;
+const MAX_CHARACTER_DESCRIPTION_CHARS: usize = 200;
+
 /// What the extraction pass reports changed during one turn. Every field
 /// defaults to empty, and `null` is treated as empty, because small models
 /// are inconsistent about both.
@@ -58,13 +66,89 @@ pub struct StateDelta {
     /// Party members who were told to stay behind / went their own way.
     #[serde(default, deserialize_with = "null_as_empty")]
     pub left_party: Vec<String>,
+    /// Individuals the narration newly introduced into the scene who are
+    /// not already known characters: a huddled figure, a voice that speaks.
+    /// Not ambient things (rats, dripping, echoes).
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub new_characters: Vec<NewCharacter>,
+    /// Characters introduced this way (not authored ones) who left the
+    /// scene for good - fled, vanished, died.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub left_scene: Vec<String>,
 }
 
-fn null_as_empty<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+/// A newly introduced character as the model reports it. Small models
+/// answer either with a bare label (`"huddled figure"`) or with an object
+/// (`{"name": ..., "description": ...}`), so both are accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NewCharacter {
+    Label(String),
+    Described {
+        name: String,
+        #[serde(default)]
+        description: Option<String>,
+    },
+}
+
+impl NewCharacter {
+    fn name(&self) -> &str {
+        match self {
+            NewCharacter::Label(name) | NewCharacter::Described { name, .. } => name,
+        }
+    }
+
+    fn description(&self) -> Option<&str> {
+        match self {
+            NewCharacter::Label(_) => None,
+            NewCharacter::Described { description, .. } => description.as_deref(),
+        }
+    }
+}
+
+/// A JSON object read as its (key, value) pairs in order, repeats included.
+struct Pairs(Vec<(String, serde_json::Value)>);
+
+impl<'de> Deserialize<'de> for Pairs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct PairsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PairsVisitor {
+            type Value = Pairs;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Pairs, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some(entry) = map.next_entry::<String, serde_json::Value>()? {
+                    pairs.push(entry);
+                }
+                Ok(Pairs(pairs))
+            }
+        }
+
+        deserializer.deserialize_map(PairsVisitor)
+    }
+}
+
+/// null, an empty list, or an empty string: "nothing was said".
+fn is_blank(value: &serde_json::Value) -> bool {
+    value.is_null()
+        || value.as_array().is_some_and(Vec::is_empty)
+        || value.as_str().is_some_and(|s| s.trim().is_empty())
+}
+
+fn null_as_empty<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl StateDelta {
@@ -78,7 +162,24 @@ impl StateDelta {
         if end < start {
             return None;
         }
-        serde_json::from_str(&raw[start..=end]).ok()
+        let text = &raw[start..=end];
+        if let Ok(delta) = serde_json::from_str::<Self>(text) {
+            return Some(delta);
+        }
+
+        // Small models sometimes repeat a key, which serde rejects outright
+        // and which would silently throw away the whole turn's changes.
+        // Merge the repeats (a later non-empty value wins; an empty repeat
+        // never erases a real one) and try again.
+        let Pairs(pairs) = serde_json::from_str(text).ok()?;
+        let mut merged = serde_json::Map::new();
+        for (key, value) in pairs {
+            let keep_existing = merged.get(&key).is_some_and(|old| !is_blank(old)) && is_blank(&value);
+            if !keep_existing {
+                merged.insert(key, value);
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(merged)).ok()
     }
 
     /// Validate this delta against `state` and apply what holds up.
@@ -137,6 +238,20 @@ impl StateDelta {
                 applied.rejected.push(name);
             } else if let Some(stored) = state.add_hint(&name) {
                 applied.hinted.push(stored);
+            }
+        }
+
+        // Presences the narration introduced (after the move, so they land
+        // in the place the player is now in), and ones that have left.
+        for name in clean(&self.left_scene) {
+            match forget_emergent(state, &name) {
+                Some(stored) => applied.departed.push(stored),
+                None => applied.rejected.push(name),
+            }
+        }
+        for spec in self.new_characters.iter().take(MAX_ITEMS_PER_FIELD) {
+            if let Some(stored) = introduce_character(state, spec) {
+                applied.introduced.push(stored);
             }
         }
 
@@ -228,6 +343,10 @@ pub struct AppliedChanges {
     pub moved_to: Option<String>,
     /// New places the player has heard of.
     pub hinted: Vec<String>,
+    /// Characters the narration introduced into the scene (their labels).
+    pub introduced: Vec<String>,
+    /// Introduced characters who left the scene for good.
+    pub departed: Vec<String>,
     /// Characters who joined / left the player party.
     pub joined: Vec<String>,
     pub left: Vec<String>,
@@ -245,6 +364,8 @@ impl AppliedChanges {
             && self.scene_removed.is_empty()
             && self.moved_to.is_none()
             && self.hinted.is_empty()
+            && self.introduced.is_empty()
+            && self.departed.is_empty()
             && self.joined.is_empty()
             && self.left.is_empty()
     }
@@ -370,6 +491,78 @@ pub(crate) fn names_match(a: &str, b: &str) -> bool {
         return false;
     }
     ta.iter().all(|t| tb.contains(t)) || tb.iter().all(|t| ta.contains(t))
+}
+
+/// Add a narration-introduced character at the player's current place.
+/// Returns the stored label, or `None` if the proposal was dropped: a
+/// blank, rambling or scenery-like label, the player's own name, or
+/// someone we already track (a later "the figure" matches the existing
+/// "huddled figure" instead of becoming a second person).
+fn introduce_character(state: &mut GameState, spec: &NewCharacter) -> Option<String> {
+    let label = strip_articles(spec.name());
+    if label.is_empty()
+        || label.split_whitespace().count() > MAX_CHARACTER_NAME_WORDS
+        || is_scenery(&label)
+        || is_character(state, &label)
+    {
+        return None;
+    }
+
+    // Make room: forget the oldest introduced character who is not with the
+    // player. If they are all here, the newcomer is the one dropped.
+    let emergent = state.characters.iter().filter(|c| c.emergent).count();
+    if emergent >= MAX_EMERGENT_CHARACTERS {
+        let here: Vec<String> = state
+            .characters_here()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let oldest_absent = state
+            .characters
+            .iter()
+            .position(|c| c.emergent && !here.contains(&c.name))?;
+        state.characters.remove(oldest_absent);
+    }
+
+    let description: String = spec
+        .description()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .unwrap_or("an unidentified presence")
+        .chars()
+        .take(MAX_CHARACTER_DESCRIPTION_CHARS)
+        .collect();
+    let mut character = crate::domain::Character::new(label.clone(), description);
+    character.emergent = true;
+    character.location = state.current_location.clone();
+    state.characters.push(character);
+    Some(label)
+}
+
+/// Remove a narration-introduced character who has left the story. Authored
+/// characters are never removed this way. Returns the stored label.
+fn forget_emergent(state: &mut GameState, name: &str) -> Option<String> {
+    let idx = state
+        .characters
+        .iter()
+        .position(|c| c.emergent && names_match(&c.name, name))?;
+    Some(state.characters.remove(idx).name)
+}
+
+/// "the huddled figure" -> "huddled figure": drop leading articles and
+/// surrounding punctuation from a label.
+fn strip_articles(label: &str) -> String {
+    let mut words: Vec<&str> = label.split_whitespace().collect();
+    while words
+        .first()
+        .is_some_and(|w| ARTICLES.contains(&clean_word(w).as_str()))
+    {
+        words.remove(0);
+    }
+    words
+        .join(" ")
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_string()
 }
 
 /// Does `text` mention the thing called `name`? True when every word of
@@ -686,6 +879,155 @@ mod tests {
         );
         assert_eq!(applied.rejected.len(), junk.len());
         assert!(applied.rejected.contains(&"stone walls".to_string()));
+    }
+
+    fn newcomer(name: &str, description: &str) -> NewCharacter {
+        NewCharacter::Described {
+            name: name.to_string(),
+            description: Some(description.to_string()),
+        }
+    }
+
+    #[test]
+    fn repeated_keys_are_merged_instead_of_losing_the_whole_turn() {
+        // The real shape of the failure: the model emitted two copies of
+        // new_characters / left_scene, the first one carrying the content.
+        let raw = r#"{"scene_added": ["lantern"], "new_characters": [{"name": "huddled figure", "description": "a still figure"}], "left_scene": [], "moved_to": "Tunnel", "new_characters": [], "left_scene": ["raspy voice"]}"#;
+
+        let parsed = StateDelta::parse_lenient(raw).expect("duplicate keys must not be fatal");
+
+        assert_eq!(parsed.scene_added, vec!["lantern"]);
+        assert_eq!(parsed.moved_to.as_deref(), Some("Tunnel"));
+        // The empty repeat did not erase the real value...
+        assert_eq!(parsed.new_characters.len(), 1);
+        // ...and a later non-empty one replaced an earlier empty one.
+        assert_eq!(parsed.left_scene, vec!["raspy voice"]);
+
+        // Still garbage in, nothing out.
+        assert!(StateDelta::parse_lenient("{\"a\": 1, \"a\": ").is_none());
+    }
+
+    #[test]
+    fn new_characters_accept_a_label_or_an_object_and_null() {
+        let raw = r#"{"new_characters": ["huddled figure", {"name": "raspy voice", "description": "speaks from the dark"}, {"name": "stranger"}], "left_scene": null}"#;
+        let parsed = StateDelta::parse_lenient(raw).unwrap();
+
+        assert_eq!(parsed.new_characters.len(), 3);
+        assert_eq!(parsed.new_characters[0], NewCharacter::Label("huddled figure".to_string()));
+        assert_eq!(parsed.new_characters[1].description(), Some("speaks from the dark"));
+        assert_eq!(parsed.new_characters[2].description(), None);
+        assert!(parsed.left_scene.is_empty());
+    }
+
+    #[test]
+    fn an_introduced_character_is_tracked_at_the_current_place() {
+        let mut state = state_with_map();
+        state.move_player("Tunnel", None);
+
+        let delta = StateDelta {
+            new_characters: vec![newcomer("the huddled figure", "a still figure in the shadows")],
+            ..Default::default()
+        };
+        let applied = delta.apply_to(&mut state);
+
+        assert_eq!(applied.introduced, vec!["huddled figure"]);
+        assert!(!applied.is_empty());
+        let figure = state.characters.iter().find(|c| c.emergent).unwrap();
+        assert_eq!(figure.name, "huddled figure");
+        assert_eq!(figure.description, "a still figure in the shadows");
+        assert_eq!(figure.location.as_deref(), Some("Tunnel"));
+        assert!(state.characters_here().iter().any(|c| c.name == "huddled figure"));
+
+        // Walk away: the figure stays where it was.
+        state.move_player("Cave Entrance", None);
+        assert!(!state.characters_here().iter().any(|c| c.name == "huddled figure"));
+    }
+
+    #[test]
+    fn repeat_mentions_and_junk_do_not_become_characters() {
+        let mut state = state_with_map(); // has Kael (player) and Mira (NPC)
+        let first = StateDelta {
+            new_characters: vec![NewCharacter::Label("huddled figure".to_string())],
+            ..Default::default()
+        };
+        first.apply_to(&mut state);
+
+        let delta = StateDelta {
+            new_characters: vec![
+                NewCharacter::Label("the figure".to_string()), // already tracked
+                NewCharacter::Label("Mira".to_string()),       // authored NPC
+                NewCharacter::Label("Kael".to_string()),       // the player
+                NewCharacter::Label("the darkness".to_string()), // scenery
+                NewCharacter::Label("a very long rambling description of someone".to_string()),
+                NewCharacter::Label("   ".to_string()),
+            ],
+            ..Default::default()
+        };
+        let applied = delta.apply_to(&mut state);
+
+        assert!(applied.introduced.is_empty());
+        assert_eq!(state.characters.iter().filter(|c| c.emergent).count(), 1);
+        assert_eq!(state.characters.len(), 3); // Kael, Mira, huddled figure
+    }
+
+    #[test]
+    fn only_introduced_characters_can_leave_the_scene() {
+        let mut state = state_with_map();
+        StateDelta {
+            new_characters: vec![NewCharacter::Label("raspy voice".to_string())],
+            ..Default::default()
+        }
+        .apply_to(&mut state);
+
+        let delta = StateDelta {
+            left_scene: vec!["the voice".to_string(), "Mira".to_string(), "nobody".to_string()],
+            ..Default::default()
+        };
+        let applied = delta.apply_to(&mut state);
+
+        assert_eq!(applied.departed, vec!["raspy voice"]);
+        // Mira is authored and survives; "nobody" was never there.
+        assert_eq!(applied.rejected, vec!["Mira", "nobody"]);
+        assert!(state.characters.iter().any(|c| c.name == "Mira"));
+        assert!(!state.characters.iter().any(|c| c.emergent));
+    }
+
+    #[test]
+    fn the_oldest_absent_newcomer_is_forgotten_to_make_room() {
+        let mut state = state_with_map();
+        let introduce = |state: &mut GameState, name: &str| {
+            StateDelta {
+                new_characters: vec![NewCharacter::Label(name.to_string())],
+                ..Default::default()
+            }
+            .apply_to(state)
+        };
+        // Fill the cap with newcomers at the entrance, then leave them.
+        for i in 0..MAX_EMERGENT_CHARACTERS {
+            introduce(&mut state, &format!("wanderer {}", ["alpha", "bravo", "charlie", "delta", "golf", "foxtrot"][i]));
+        }
+        state.move_player("Tunnel", None);
+
+        let applied = introduce(&mut state, "lantern bearer");
+
+        assert_eq!(applied.introduced, vec!["lantern bearer"]);
+        let names: Vec<&str> = state
+            .characters
+            .iter()
+            .filter(|c| c.emergent)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names.len(), MAX_EMERGENT_CHARACTERS);
+        assert!(!names.contains(&"wanderer alpha")); // the oldest went
+        assert!(names.contains(&"lantern bearer"));
+
+        // When every newcomer is right here, the newest is the one dropped.
+        let mut crowded = state_with_map();
+        for name in ["one", "two", "three", "four", "five", "six"] {
+            introduce(&mut crowded, &format!("person {name}"));
+        }
+        let applied = introduce(&mut crowded, "seventh person");
+        assert!(applied.introduced.is_empty());
     }
 
     #[test]

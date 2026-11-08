@@ -462,8 +462,8 @@ pub fn build_assessment_messages(state: &GameState, player_input: &str) -> Vec<C
     ]
 }
 
-const EXTRACTION_SYSTEM_PROMPT: &str = "You track physical items in an interactive story. \
-Read the player's action and the narration of what happened, then report item changes as a \
+const EXTRACTION_SYSTEM_PROMPT: &str = "You track items and characters in an interactive story. \
+Read the player's action and the narration of what happened, then report what changed as a \
 single JSON object and nothing else.
 
 Keys (each a list of short singular noun phrases such as \"wall torch\" or \"rusty key\"; \
@@ -479,6 +479,14 @@ Never list people or creatures. When unsure, leave it out.
 destroyed, used up). Not when one of several is used.
 - \"scene_removed\": objects destroyed or otherwise vanished from the scene. Do not list objects \
 the player merely picked up; taking is tracked automatically.
+- \"new_characters\": individual people or creatures the narration newly introduces who act, \
+speak or are clearly present as a distinct being, such as a huddled figure, a stranger, or a \
+voice that speaks. Each is an object like {\"name\": \"huddled figure\", \"description\": \"a still \
+figure shrouded in shadow\"}, with a name of 2-3 words and no article. Never list the player, \
+anyone already named under Characters here, ambient things (rats, insects, dripping, wind, \
+echoes), or groups. When unsure, leave it out.
+- \"left_scene\": names (as shown under Characters here) of characters the narration says have \
+left the scene for good: fled, vanished or died.
 
 If nothing changed, use empty lists. Only report what the narration confirms actually \
 happened, not what the player merely attempted.
@@ -486,7 +494,7 @@ happened, not what the player merely attempted.
 Example
 Player action: I take the key from the shelf and put it in my pocket.
 Narration: Dust coats the shelf, but the rusty key comes away easily. You slip it into your pocket.
-Output: {\"scene_added\": [\"rusty key\"], \"gained\": [\"rusty key\"], \"lost\": [], \"scene_removed\": []}";
+Output: {\"scene_added\": [\"rusty key\"], \"gained\": [\"rusty key\"], \"lost\": [], \"scene_removed\": [], \"new_characters\": [], \"left_scene\": []}";
 
 /// Appended to the extraction prompt only when the session tracks places,
 /// so item-only sessions keep the shorter (faster, less error-prone) prompt.
@@ -510,6 +518,7 @@ Player action: I walk down into the tunnel.
 Narration: You duck into a low, dripping tunnel that smells of wet stone. Rue stays at the cave mouth, \
 calling something about the old watchtower to the east.
 Output: {\"scene_added\": [], \"gained\": [], \"lost\": [], \"scene_removed\": [], \
+\"new_characters\": [], \"left_scene\": [], \
 \"moved_to\": \"Tunnel\", \"place_description\": \"A low, dripping tunnel that smells of wet stone.\", \
 \"places_hinted\": [\"old watchtower\"], \"joined_party\": [], \"left_party\": []}";
 
@@ -534,30 +543,35 @@ pub fn build_extraction_messages(
         state.scene_objects.join(", ")
     };
 
+    // Who is already tracked here, so a repeat mention of "the figure" is
+    // not reported as a new arrival.
+    let here: Vec<String> = state
+        .characters_here()
+        .iter()
+        .map(|c| {
+            if c.follows_player {
+                format!("{} (in the party)", c.name)
+            } else {
+                c.name.clone()
+            }
+        })
+        .collect();
+    let here = if here.is_empty() { "none".to_string() } else { here.join(", ") };
+
     let mut system = EXTRACTION_SYSTEM_PROMPT.to_string();
-    let mut places = String::new();
-    if let Some(location) = state.current_location() {
-        system.push_str(EXTRACTION_PLACES_ADDENDUM);
-        let here: Vec<String> = state
-            .characters_here()
-            .iter()
-            .map(|c| {
-                if c.follows_player {
-                    format!("{} (in the party)", c.name)
-                } else {
-                    c.name.clone()
-                }
-            })
-            .collect();
-        places = format!(
-            "Current location (before this turn): {}\n\
-             Adjacent places: {}\n\
-             Characters here: {}\n",
-            location.name,
-            describe_exits(state),
-            if here.is_empty() { "none".to_string() } else { here.join(", ") }
-        );
-    }
+    let places = match state.current_location() {
+        Some(location) => {
+            system.push_str(EXTRACTION_PLACES_ADDENDUM);
+            format!(
+                "Current location (before this turn): {}\n\
+                 Adjacent places: {}\n\
+                 Characters here: {here}\n",
+                location.name,
+                describe_exits(state),
+            )
+        }
+        None => format!("Characters here: {here}\n"),
+    };
 
     let user = format!(
         "Player character: {who}\n\
@@ -973,6 +987,23 @@ mod tests {
         let plain = build_assessment_messages(&GameState::new("A cave"), "I wave.");
         assert!(!plain[0].content.contains("travel_to"));
         assert!(!plain[1].content.contains("Known places"));
+    }
+
+    #[test]
+    fn extraction_asks_about_new_characters_and_shows_who_is_already_tracked() {
+        // Without a map too: the item-only prompt gains the character keys.
+        let mut plain = GameState::new("A cave");
+        plain.characters.push(Character::new("Rue", "A hermit"));
+        let mut figure = Character::new("huddled figure", "a still figure");
+        figure.emergent = true;
+        plain.characters.push(figure);
+
+        let messages = build_extraction_messages(&plain, "I look.", "You look.");
+
+        assert!(messages[0].content.contains("\"new_characters\""));
+        assert!(messages[0].content.contains("\"left_scene\""));
+        assert!(!messages[0].content.contains("moved_to")); // still no places
+        assert!(messages[1].content.contains("Characters here: Rue, huddled figure"));
     }
 
     #[test]

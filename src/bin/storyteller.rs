@@ -288,6 +288,14 @@ fn print_changes(changes: &AppliedChanges) {
         println!("(heard of: {place})");
         any = true;
     }
+    for who in &changes.introduced {
+        println!("(someone appears: {who})");
+        any = true;
+    }
+    for who in &changes.departed {
+        println!("(gone: {who})");
+        any = true;
+    }
     for who in &changes.joined {
         println!("(+ party: {who})");
         any = true;
