@@ -28,7 +28,8 @@
 //!   /save [path]        save the session (default: save.json)
 //!   /name <new name>    rename your character (only before your first action)
 //!   /desc <new desc>    rewrite your character's description (same limit)
-//!   /gender <gender>    set your character's gender (same limit)
+//!   /gender <gender>    set your character's gender (same limit); also sets
+//!                       pronouns until you use /pronouns yourself
 //!   /pronouns <p/p>     set pronouns, e.g. she/her (same limit)
 //!   /inv                show what you're carrying and what's in the scene
 //!   /where, /map        show your location, nearby places and who is with you
@@ -180,6 +181,9 @@ fn run() -> Result<()> {
     println!("\n=== {} ===\n", session.state().scene);
     println!("Type what you do or say. /help for commands.\n");
 
+    // Set once the player issues `/pronouns`; until then `/gender` derives them.
+    let mut pronouns_explicit = false;
+
     let stdin = io::stdin();
     loop {
         print!("> ");
@@ -230,13 +234,22 @@ fn run() -> Result<()> {
                     })
                 }
                 Command::Gender => {
+                    // Until the player sets pronouns themselves, keep them in
+                    // step with the gender.
+                    let derive = !pronouns_explicit;
                     set_player_field(&mut session, command, "gender", rest, |player, value| {
                         player.attributes.insert("gender".to_string(), value.to_string());
+                        if derive {
+                            let pronouns = derive_pronouns(value);
+                            player.attributes.insert("pronouns".to_string(), pronouns.to_string());
+                            println!("(pronouns set to {pronouns} - /pronouns to change)");
+                        }
                     })
                 }
                 Command::Pronouns => {
                     set_player_field(&mut session, command, "pronouns", rest, |player, value| {
                         player.attributes.insert("pronouns".to_string(), value.to_string());
+                        pronouns_explicit = true;
                     })
                 }
             }
@@ -266,6 +279,25 @@ fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Best-effort pronouns for a free-form gender. Matches whole words (so
+/// "female" isn't read as "male"); anything unrecognised, non-binary, or
+/// mixed falls back to they/them.
+fn derive_pronouns(gender: &str) -> &'static str {
+    let lower = gender.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |set: &[&str]| words.iter().any(|w| set.contains(w));
+    let female = has(&["female", "woman", "girl", "f", "she", "lady"]);
+    let male = has(&["male", "man", "boy", "m", "he", "gentleman"]);
+    match (female, male) {
+        (true, false) => "she/her",
+        (false, true) => "he/him",
+        _ => "they/them",
+    }
 }
 
 /// Every slash command. The set is closed, so it's an enum parsed once at the
@@ -484,7 +516,8 @@ fn print_help() {
          /save [path]       save the session (default: {DEFAULT_SAVE_PATH})\n  \
          /name <new name>   rename your character (only before your first action)\n  \
          /desc <new desc>   rewrite your character's description (same limit)\n  \
-         /gender <gender>   set your character's gender (same limit)\n  \
+         /gender <gender>   set your character's gender (same limit); also sets\n  \
+                            pronouns until you use /pronouns yourself\n  \
          /pronouns <p/p>    set pronouns, e.g. she/her (same limit)\n  \
          /inv               show what you're carrying and what's in the scene\n  \
          /where, /map       show your location, nearby places and who is with you\n  \
@@ -496,6 +529,17 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derives_pronouns_from_gender() {
+        assert_eq!(derive_pronouns("female"), "she/her");
+        assert_eq!(derive_pronouns("Woman"), "she/her");
+        assert_eq!(derive_pronouns("male"), "he/him");
+        assert_eq!(derive_pronouns("trans man"), "he/him");
+        assert_eq!(derive_pronouns("non-binary"), "they/them");
+        assert_eq!(derive_pronouns("genderfluid"), "they/them");
+        assert_eq!(derive_pronouns("male and female"), "they/them");
+    }
 
     #[test]
     fn parses_commands_and_aliases() {
