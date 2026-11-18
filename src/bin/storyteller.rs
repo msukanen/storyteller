@@ -205,35 +205,40 @@ fn run() -> Result<()> {
                 .unwrap_or((command, ""));
             let rest = rest.trim();
 
-            match cmd {
-                "quit" | "exit" => break,
-                "help" => print_help(),
-                "inv" | "inventory" | "i" => print_inventory(&session),
-                "where" | "map" | "w" => print_where(&session),
-                "save" => {
+            let Some(command) = Command::parse(cmd) else {
+                println!("Unknown command - /help for a list.");
+                continue;
+            };
+            match command {
+                Command::Quit => break,
+                Command::Help => print_help(),
+                Command::Inventory => print_inventory(&session),
+                Command::Where => print_where(&session),
+                Command::Save => {
                     let path = if rest.is_empty() { DEFAULT_SAVE_PATH } else { rest };
                     session.save_to_file(path)?;
                     println!("(saved to {path})");
                 }
-                "name" => set_player_field(&mut session, "name", "name", rest, |player, value| {
-                    player.name = value.to_string();
-                }),
-                "desc" => set_player_field(
-                    &mut session,
-                    "desc",
-                    "description",
-                    rest,
-                    |player, value| player.description = value.to_string(),
-                ),
-                "gender" => set_player_field(&mut session, "gender", "gender", rest, |player, value| {
-                    player.attributes.insert("gender".to_string(), value.to_string());
-                }),
-                "pronouns" => {
-                    set_player_field(&mut session, "pronouns", "pronouns", rest, |player, value| {
+                Command::Name => {
+                    set_player_field(&mut session, command, "name", rest, |player, value| {
+                        player.name = value.to_string();
+                    })
+                }
+                Command::Desc => {
+                    set_player_field(&mut session, command, "description", rest, |player, value| {
+                        player.description = value.to_string();
+                    })
+                }
+                Command::Gender => {
+                    set_player_field(&mut session, command, "gender", rest, |player, value| {
+                        player.attributes.insert("gender".to_string(), value.to_string());
+                    })
+                }
+                Command::Pronouns => {
+                    set_player_field(&mut session, command, "pronouns", rest, |player, value| {
                         player.attributes.insert("pronouns".to_string(), value.to_string());
                     })
                 }
-                _ => println!("Unknown command - /help for a list."),
             }
             continue;
         }
@@ -263,6 +268,54 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// Every slash command. The set is closed, so it's an enum parsed once at the
+/// edge; the free-form field labels shown to the player stay plain strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Quit,
+    Help,
+    Inventory,
+    Where,
+    Save,
+    Name,
+    Desc,
+    Gender,
+    Pronouns,
+}
+
+impl Command {
+    /// Maps what the player typed after `/` (aliases included) to a command.
+    fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "quit" | "exit" => Self::Quit,
+            "help" => Self::Help,
+            "inv" | "inventory" | "i" => Self::Inventory,
+            "where" | "map" | "w" => Self::Where,
+            "save" => Self::Save,
+            "name" => Self::Name,
+            "desc" => Self::Desc,
+            "gender" => Self::Gender,
+            "pronouns" => Self::Pronouns,
+            _ => return None,
+        })
+    }
+
+    /// The canonical word, as shown in usage messages.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Quit => "quit",
+            Self::Help => "help",
+            Self::Inventory => "inv",
+            Self::Where => "where",
+            Self::Save => "save",
+            Self::Name => "name",
+            Self::Desc => "desc",
+            Self::Gender => "gender",
+            Self::Pronouns => "pronouns",
+        }
+    }
+}
+
 /// Backs `/name` and `/desc`: both let the player edit their own character
 /// up until they've actually done something with it, at which point letting
 /// them silently rewrite who they are mid-story would be confusing (and
@@ -271,7 +324,7 @@ fn run() -> Result<()> {
 /// instead.
 fn set_player_field(
     session: &mut Session,
-    command: &str,
+    command: Command,
     field_name: &str,
     value: &str,
     apply: impl FnOnce(&mut Character, &str),
@@ -281,7 +334,7 @@ fn set_player_field(
         return;
     }
     if value.is_empty() {
-        println!("(usage: /{command} <new {field_name}>)");
+        println!("(usage: /{} <new {field_name}>)", command.word());
         return;
     }
     match session.state_mut().player_character_mut() {
@@ -443,6 +496,28 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_commands_and_aliases() {
+        assert_eq!(Command::parse("exit"), Some(Command::Quit));
+        assert_eq!(Command::parse("i"), Some(Command::Inventory));
+        assert_eq!(Command::parse("map"), Some(Command::Where));
+        assert_eq!(Command::parse("nonsense"), None);
+        // The canonical word always parses back to the same command.
+        for c in [
+            Command::Quit,
+            Command::Help,
+            Command::Inventory,
+            Command::Where,
+            Command::Save,
+            Command::Name,
+            Command::Desc,
+            Command::Gender,
+            Command::Pronouns,
+        ] {
+            assert_eq!(Command::parse(c.word()), Some(c));
+        }
+    }
 
     #[test]
     fn wraps_without_ever_splitting_a_word() {
