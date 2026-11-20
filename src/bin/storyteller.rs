@@ -31,6 +31,7 @@
 //!   /gender <gender>    set your character's gender (same limit); also sets
 //!                       pronouns until you use /pronouns yourself
 //!   /pronouns <p/p>     set pronouns, e.g. she/her (same limit)
+//!   /me                 show your character: name, description, gender, stats
 //!   /inv                show what you're carrying and what's in the scene
 //!   /where, /map        show your location, nearby places and who is with you
 //!   /quit, /exit        leave
@@ -217,6 +218,7 @@ fn run() -> Result<()> {
                 Command::Quit => break,
                 Command::Help => print_help(),
                 Command::Inventory => print_inventory(&session),
+                Command::Me => print_me(&session),
                 Command::Where => print_where(&session),
                 Command::Save => {
                     let path = if rest.is_empty() { DEFAULT_SAVE_PATH } else { rest };
@@ -307,6 +309,7 @@ enum Command {
     Quit,
     Help,
     Inventory,
+    Me,
     Where,
     Save,
     Name,
@@ -322,6 +325,7 @@ impl Command {
             "quit" | "exit" => Self::Quit,
             "help" => Self::Help,
             "inv" | "inventory" | "i" => Self::Inventory,
+            "me" | "character" | "char" | "status" => Self::Me,
             "where" | "map" | "w" => Self::Where,
             "save" => Self::Save,
             "name" => Self::Name,
@@ -338,6 +342,7 @@ impl Command {
             Self::Quit => "quit",
             Self::Help => "help",
             Self::Inventory => "inv",
+            Self::Me => "me",
             Self::Where => "where",
             Self::Save => "save",
             Self::Name => "name",
@@ -510,6 +515,51 @@ fn print_inventory(session: &Session) {
     println!("\nCarrying: {carrying}\nIn the scene: {in_scene}\n");
 }
 
+/// `/me`: the player character as the story sees it. Gender and pronouns
+/// are shown as "not set" rather than hidden, so it's clear what the model
+/// is (not) being told; traits, stats and any other attributes only appear
+/// when there are some.
+fn print_me(session: &Session) {
+    let Some(player) = session.state().player_character() else {
+        println!("(no player character)");
+        return;
+    };
+    let attr = |key: &str| {
+        player
+            .attributes
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or("not set")
+    };
+    println!("\nName:        {}", player.name);
+    println!("Description: {}", player.description);
+    println!("Gender:      {}", attr("gender"));
+    println!("Pronouns:    {}", attr("pronouns"));
+    if !player.traits.is_empty() {
+        println!("Traits:      {}", player.traits.join(", "));
+    }
+    let mut others: Vec<_> = player
+        .attributes
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "gender" | "pronouns"))
+        .map(|(key, value)| format!("{key}: {value}"))
+        .collect();
+    others.sort();
+    if !others.is_empty() {
+        println!("Other:       {}", others.join(", "));
+    }
+    let mut stats: Vec<_> = player
+        .stats
+        .iter()
+        .map(|(key, value)| format!("{key} {value}"))
+        .collect();
+    stats.sort();
+    if !stats.is_empty() {
+        println!("Stats:       {}", stats.join(", "));
+    }
+    println!();
+}
+
 fn print_help() {
     let text = format!(
         r#"
@@ -520,6 +570,7 @@ Commands:
   /gender <gender>   set your character's gender (same limit); also sets
                      pronouns until you use /pronouns yourself
   /pronouns <p/p>    set pronouns, e.g. she/her (same limit)
+  /me                show your character: name, description, gender, stats
   /inv               show what you're carrying and what's in the scene
   /where, /map       show your location, nearby places and who is with you
   /quit, /exit       leave
@@ -555,6 +606,7 @@ mod tests {
             Command::Quit,
             Command::Help,
             Command::Inventory,
+            Command::Me,
             Command::Where,
             Command::Save,
             Command::Name,
