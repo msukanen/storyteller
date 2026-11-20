@@ -511,19 +511,22 @@ fn print_inventory(session: &Session) {
 }
 
 fn print_help() {
-    println!(
-        "\nCommands:\n  \
-         /save [path]       save the session (default: {DEFAULT_SAVE_PATH})\n  \
-         /name <new name>   rename your character (only before your first action)\n  \
-         /desc <new desc>   rewrite your character's description (same limit)\n  \
-         /gender <gender>   set your character's gender (same limit); also sets\n  \
-                            pronouns until you use /pronouns yourself\n  \
-         /pronouns <p/p>    set pronouns, e.g. she/her (same limit)\n  \
-         /inv               show what you're carrying and what's in the scene\n  \
-         /where, /map       show your location, nearby places and who is with you\n  \
-         /quit, /exit       leave\n  \
-         /help              show this list\n"
+    let text = format!(
+        r#"
+Commands:
+  /save [path]       save the session (default: {DEFAULT_SAVE_PATH})
+  /name <new name>   rename your character (only before your first action)
+  /desc <new desc>   rewrite your character's description (same limit)
+  /gender <gender>   set your character's gender (same limit); also sets
+                     pronouns until you use /pronouns yourself
+  /pronouns <p/p>    set pronouns, e.g. she/her (same limit)
+  /inv               show what you're carrying and what's in the scene
+  /where, /map       show your location, nearby places and who is with you
+  /quit, /exit       leave
+  /help              show this list
+    "#
     );
+    println!("{}\n", text.trim_end());
 }
 
 #[cfg(test)]
