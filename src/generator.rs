@@ -363,11 +363,77 @@ fn tokenize_prompt(model: &LlamaModel, prompt: &str) -> Vec<LlamaToken> {
 /// middle of a multi-byte character, so the bytes go through the stateful
 /// UTF-8 `decoder`, which holds the partial character for the next token.
 fn push_piece(vocab: &LlamaVocab<'_>, token: LlamaToken, decoder: &mut Decoder, output: &mut String) {
-    let bytes = vocab.token_to_piece(token, false, None);
+    push_bytes(&vocab.token_to_piece(token, false, None), decoder, output);
+}
+
+fn push_bytes(bytes: &[u8], decoder: &mut Decoder, output: &mut String) {
     output.reserve(decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len() * 3));
     // `decode_to_string` stops only when the input is consumed or the output
     // is full; the reserve above makes the latter impossible.
-    let _ = decoder.decode_to_string(&bytes, output, false);
+    let _ = decoder.decode_to_string(bytes, output, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feeds `bytes` through the decoder in the given chunk sizes.
+    fn decode_in_chunks(bytes: &[u8], sizes: &[usize]) -> String {
+        let mut decoder = encoding_rs::UTF_8.new_decoder();
+        let mut out = String::new();
+        let mut rest = bytes;
+        for &n in sizes.iter().cycle() {
+            if rest.is_empty() {
+                break;
+            }
+            let (chunk, tail) = rest.split_at(n.min(rest.len()));
+            push_bytes(chunk, &mut decoder, &mut out);
+            rest = tail;
+        }
+        out
+    }
+
+    #[test]
+    fn characters_split_across_tokens_survive() {
+        let text = "Rue's lämpö: 5 € - 🙂 \u{4e2d}\u{6587} \u{1f409}!";
+        // One byte at a time is the worst case: every multi-byte character
+        // is split at every possible point.
+        assert_eq!(decode_in_chunks(text.as_bytes(), &[1]), text);
+        assert_eq!(decode_in_chunks(text.as_bytes(), &[2, 3]), text);
+        assert_eq!(decode_in_chunks(text.as_bytes(), &[5]), text);
+    }
+
+    /// Real-model check: tokenizes text full of multi-byte characters, then
+    /// decodes it token by token the way generation does. Needs a model, so
+    /// it only runs on request:
+    ///   MODEL=~/models/model.gguf cargo test --release --features cuda -- --ignored real_model
+    #[test]
+    #[ignore]
+    fn real_model_round_trips_multibyte_text() {
+        let path = std::env::var("MODEL").expect("set MODEL to a .gguf path");
+        let backend = shared_backend().unwrap();
+        let params = LlamaModelParams::default().with_n_gpu_layers(999);
+        let model = LlamaModel::load_from_file(backend, &path, &params).unwrap();
+        let vocab = model.vocab();
+
+        let text = "Hei, vanha mies sanoi: \"Älä mene sinne!\" 🙂 \u{1f409} \u{4e2d}\u{6587} naïve café €5";
+        let tokens = vocab.tokenize(text.as_bytes(), false, false);
+
+        let mut split = 0;
+        for t in &tokens {
+            if std::str::from_utf8(&vocab.token_to_piece(*t, false, None)).is_err() {
+                split += 1;
+            }
+        }
+        let mut decoder = encoding_rs::UTF_8.new_decoder();
+        let mut out = String::new();
+        for t in &tokens {
+            push_piece(&vocab, *t, &mut decoder, &mut out);
+        }
+        eprintln!("{} tokens, {split} of them end mid-character", tokens.len());
+        assert!(split > 0, "test text should actually split a character");
+        assert_eq!(out, text);
+    }
 }
 
 /// Convert our backend-agnostic messages into llama-cpp-2's type.
