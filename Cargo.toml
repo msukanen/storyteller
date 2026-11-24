@@ -16,7 +16,9 @@ toml = "0.8"
 
 # Local LLM inference backend. Swap for `candle-core` / `candle-transformers`
 # if you'd rather avoid the C++ FFI dependency of llama.cpp.
-llama-cpp-2 = "0.1.161"
+# Pinned exactly: llama-cpp-2 changes its API within 0.1.x (0.1.157 -> 0.1.161
+# moved tokenizing onto `LlamaVocab`), so bump it deliberately.
+llama-cpp-2 = "=0.1.161"
 
 # Lets LlamaCppGenerator own both the LlamaModel and the LlamaContext that
 # borrows from it in a single struct (a self-referential struct, which safe

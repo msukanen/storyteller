@@ -6,6 +6,5 @@ target
 *.pdb
 **/mutants.out*/
 *.gguf
-*.lock
 save.json
 wip.*
