@@ -10,8 +10,10 @@ use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
+use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::token::LlamaToken;
+use llama_cpp_2::vocab::LlamaVocab;
 use crate::changes::StateDelta;
 use crate::checks::{ActionCheck, CheckOutcome};
 use crate::domain::GameState;
@@ -345,12 +347,27 @@ impl LlamaCppGenerator {
             let prompt = model
                 .apply_chat_template(&tmpl, &llama_messages, true)
                 .map_err(|e| StoryError::Prompt(e.to_string()))?;
-            let tokens = model
-                .str_to_token(&prompt, AddBos::Always)
-                .map_err(|e| StoryError::Prompt(e.to_string()))?;
-            Ok(tokens.len())
+            Ok(tokenize_prompt(model, &prompt).len())
         })
     }
+}
+
+/// Tokenizes a chat-templated prompt: adds the model's BOS and parses the
+/// template's special tokens (`<|start_header_id|>` and friends) as tokens
+/// rather than literal text.
+fn tokenize_prompt(model: &LlamaModel, prompt: &str) -> Vec<LlamaToken> {
+    model.vocab().tokenize(prompt.as_bytes(), true, true)
+}
+
+/// Appends one generated token's text to `output`. A token can end in the
+/// middle of a multi-byte character, so the bytes go through the stateful
+/// UTF-8 `decoder`, which holds the partial character for the next token.
+fn push_piece(vocab: &LlamaVocab<'_>, token: LlamaToken, decoder: &mut Decoder, output: &mut String) {
+    let bytes = vocab.token_to_piece(token, false, None);
+    output.reserve(decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len() * 3));
+    // `decode_to_string` stops only when the input is consumed or the output
+    // is full; the reserve above makes the latter impossible.
+    let _ = decoder.decode_to_string(&bytes, output, false);
 }
 
 /// Convert our backend-agnostic messages into llama-cpp-2's type.
@@ -495,9 +512,7 @@ fn run_completion(
             .apply_chat_template(&tmpl, &llama_messages, true)
             .map_err(|e| StoryError::Prompt(e.to_string()))?;
 
-        let tokens = model
-            .str_to_token(&prompt, AddBos::Always)
-            .map_err(|e| StoryError::Prompt(e.to_string()))?;
+        let tokens = tokenize_prompt(model, &prompt);
 
         // Refuse, politely, what the context cannot hold. Decoding it would
         // either fail or trip a llama.cpp assertion that aborts the process.
@@ -538,6 +553,7 @@ fn run_completion(
         let mut first_token_at: Option<std::time::Instant> = None;
         let mut generated = 0usize;
 
+        let vocab = model.vocab();
         let mut n_past = tokens.len() as i32;
         let mut output = String::new();
         let mut hit_eog = false;
@@ -547,15 +563,12 @@ fn run_completion(
             first_token_at.get_or_insert_with(std::time::Instant::now);
             sampler.accept(token);
 
-            if model.is_eog_token(token) {
+            if vocab.is_eog(token) {
                 hit_eog = true;
                 break;
             }
 
-            let piece = model
-                .token_to_piece(token, &mut *decoder, false, None)
-                .map_err(|e| StoryError::Inference(e.to_string()))?;
-            output.push_str(&piece);
+            push_piece(&vocab, token, &mut *decoder, &mut output);
 
             batch.clear();
             batch
